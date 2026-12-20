@@ -14,8 +14,218 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
+
+/// Loopback port range used by the Chrome extension bridge. The extension probes the same list.
+const EXT_BASE_PORT: u16 = 37127;
+const EXT_PORT_TRIES: u16 = 12;
+
+/// Only the bundled Chrome extension (and local tools) may talk to the bridge. A web page
+/// cannot pass this check because a cross-origin preflight from a website gets no CORS grant.
+fn ext_cors_origin(origin: &str) -> Option<&str> {
+    if origin.starts_with("chrome-extension://")
+        || origin.starts_with("http://localhost")
+        || origin.starts_with("http://127.0.0.1")
+    {
+        Some(origin)
+    } else {
+        None
+    }
+}
+
+async fn ext_reply(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+    origin: Option<&str>,
+) -> std::io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n",
+        status,
+        content_type,
+        body.as_bytes().len()
+    );
+    if let Some(o) = origin {
+        head.push_str(&format!(
+            "Access-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, x-takadl-client\r\nAccess-Control-Max-Age: 600\r\n",
+            o
+        ));
+    }
+    // Terminate the header block; the body follows immediately after this blank line.
+    head.push_str("\r\n");
+    let mut out = head.into_bytes();
+    out.extend_from_slice(body.as_bytes());
+    stream.write_all(&out).await?;
+    stream.flush().await
+}
+
+async fn ext_handle(stream: &mut TcpStream, engine: &Arc<Engine>) {
+    let _ = ext_handle_inner(stream, engine).await;
+}
+
+async fn ext_handle_inner(stream: &mut TcpStream, engine: &Arc<Engine>) -> std::io::Result<()> {
+    let mut buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if buf.len() > 64 * 1024 {
+            return Ok(());
+        }
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_ascii_uppercase();
+    let path = parts.next().unwrap_or("").to_string();
+    let mut content_length = 0usize;
+    let mut origin = String::new();
+    let mut client_header = false;
+    let mut expect_continue = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            match k.trim().to_ascii_lowercase().as_str() {
+                "content-length" => content_length = v.trim().parse().unwrap_or(0),
+                "origin" => origin = v.trim().to_string(),
+                "x-takadl-client" => client_header = true,
+                "expect" => expect_continue = v.trim().eq_ignore_ascii_case("100-continue"),
+                _ => {}
+            }
+        }
+    }
+    let allowed = ext_cors_origin(&origin);
+    if method == "OPTIONS" {
+        return ext_reply(stream, "204 No Content", "text/plain", "", allowed).await;
+    }
+    if expect_continue && content_length > 0 {
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+        stream.flush().await?;
+    }
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    let path_only = path.split('?').next().unwrap_or("").to_string();
+    match (method.as_str(), path_only.as_str()) {
+        ("GET", "/api/ping") => {
+            let (version, queued, active, port, added) = {
+                let mut st = engine.state.lock().unwrap();
+                st.extension_last_seen = Some(Local::now());
+                (
+                    crate::model::APP_VERSION.to_string(),
+                    st.jobs.iter().filter(|j| j.status == Status::Queued).count(),
+                    st.jobs.iter().filter(|j| j.status.is_active()).count(),
+                    st.extension_port,
+                    st.extension_added,
+                )
+            };
+            let body = serde_json::json!({
+                "ok": true,
+                "app": "TaKaDL",
+                "version": version,
+                "queued": queued,
+                "active": active,
+                "port": port,
+                "added": added,
+            })
+            .to_string();
+            ext_reply(stream, "200 OK", "application/json", &body, allowed).await
+        }
+        ("POST", "/api/add") => {
+            if !client_header {
+                return ext_reply(
+                    stream,
+                    "403 Forbidden",
+                    "application/json",
+                    "{\"ok\":false,\"error\":\"missing client header\"}",
+                    allowed,
+                )
+                .await;
+            }
+            let text = String::from_utf8_lossy(&body).to_string();
+            let value: serde_json::Value =
+                serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+            let start_now = value.get("start_now").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut links: Vec<(String, Option<String>)> = Vec::new();
+            if let Some(arr) = value.get("urls").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(u) = item.as_str() {
+                        links.push((u.to_string(), None));
+                    }
+                }
+            } else if let Some(u) = value.get("urls").and_then(|v| v.as_str()) {
+                for link in extract_links(u) {
+                    links.push((link, None));
+                }
+            } else if let Some(u) = value.get("url").and_then(|v| v.as_str()) {
+                let name = value
+                    .get("filename")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                links.push((u.to_string(), name));
+            } else if let Some(t) = value.get("text").and_then(|v| v.as_str()) {
+                for link in extract_links(t) {
+                    links.push((link, None));
+                }
+            }
+            let mut added = 0usize;
+            for (u, n) in &links {
+                if engine.add_link_named(u, n.as_deref(), start_now) {
+                    added += 1;
+                }
+            }
+            {
+                let mut st = engine.state.lock().unwrap();
+                st.extension_last_seen = Some(Local::now());
+                if added > 0 {
+                    st.extension_added += added as u64;
+                    st.set_notice(format!(
+                        "Added {} link(s) from Chrome{}.",
+                        added,
+                        if start_now { " and started the download" } else { "" }
+                    ));
+                } else {
+                    st.set_error("The Chrome extension sent no usable http(s) link.");
+                }
+            }
+            engine.mark_dirty();
+            let body = serde_json::json!({ "ok": added > 0, "added": added }).to_string();
+            ext_reply(stream, "200 OK", "application/json", &body, allowed).await
+        }
+        ("POST", "/api/show") => {
+            {
+                let mut st = engine.state.lock().unwrap();
+                st.extension_last_seen = Some(Local::now());
+                st.extension_focus_requested = true;
+            }
+            ext_reply(stream, "200 OK", "application/json", "{\"ok\":true}", allowed).await
+        }
+        _ => {
+            ext_reply(
+                stream,
+                "404 Not Found",
+                "application/json",
+                "{\"ok\":false,\"error\":\"not found\"}",
+                allowed,
+            )
+            .await
+        }
+    }
+}
 
 pub struct JobShared {
     /// Smooth display value: completed bytes at start + bytes of finished chunks.
@@ -78,6 +288,8 @@ impl Engine {
             pending_delete: Mutex::new(Vec::new()),
             tick_count: Mutex::new(0),
         });
+        engine.restore_schedule();
+        engine.start_extension_server();
         let weak = Arc::downgrade(&engine);
         engine.rt.spawn(async move {
             loop {
@@ -91,6 +303,72 @@ impl Engine {
         engine
     }
 
+    /// Re-arms the saved Time schedule after a restart. Daily schedules roll forward to
+    /// their next occurrence; an expired one-off schedule is dropped with an explanation.
+    fn restore_schedule(self: &Arc<Self>) {
+        let now = Local::now();
+        let (mut when, mut end, action, daily) = {
+            let st = self.state.lock().unwrap();
+            let Some(w) = st.armed_for else {
+                return;
+            };
+            (w, st.armed_end, st.armed_action, st.armed_daily)
+        };
+        if when <= now + chrono::Duration::seconds(1) {
+            if daily {
+                let mut guard = 0;
+                while when <= now + chrono::Duration::seconds(1) && guard < 4000 {
+                    when += chrono::Duration::days(1);
+                    if let Some(e) = end.as_mut() {
+                        *e += chrono::Duration::days(1);
+                    }
+                    guard += 1;
+                }
+            } else {
+                let mut st = self.state.lock().unwrap();
+                st.armed_for = None;
+                st.armed_end = None;
+                st.armed_daily = false;
+                st.set_notice("The saved Time schedule expired before TaKaDL opened. Set a new time and press Start.");
+                drop(st);
+                self.save_now();
+                return;
+            }
+        }
+        let flag = self.wake_flag.clone();
+        match sys::WakeTimer::arm(when, move || {
+            flag.store(true, Ordering::SeqCst);
+        }) {
+            Ok(timer) => {
+                *self.wake.lock().unwrap() = Some(timer);
+                let mut st = self.state.lock().unwrap();
+                st.armed_for = Some(when);
+                st.armed_end = end;
+                st.armed_action = action;
+                st.armed_daily = daily;
+                let until = end
+                    .map(|e| e.format("%Y-%m-%d %H:%M").to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                st.set_notice(format!(
+                    "Saved Time schedule restored: {} until {}.",
+                    when.format("%Y-%m-%d %H:%M"),
+                    until
+                ));
+                drop(st);
+                self.mark_dirty();
+            }
+            Err(e) => {
+                let mut st = self.state.lock().unwrap();
+                st.armed_for = None;
+                st.armed_end = None;
+                st.armed_daily = false;
+                st.set_error(format!("Could not restore saved Time schedule: {}", e));
+                drop(st);
+                self.mark_dirty();
+            }
+        }
+    }
+
     pub fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::SeqCst);
     }
@@ -101,18 +379,21 @@ impl Engine {
         self.dirty.store(false, Ordering::SeqCst);
     }
 
-    pub fn add_links(&self, text: &str) -> usize {
+    /// Adds links to the queue. With `download_now`, they start immediately even when
+    /// "Start new links automatically" is off, and are placed ahead of waiting items.
+    pub fn add_links(&self, text: &str, download_now: bool) -> usize {
         let links = extract_links(text);
         if links.is_empty() {
             return 0;
         }
         let mut st = self.state.lock().unwrap();
-        let auto = st.config.auto_start;
+        let auto = st.config.auto_start || download_now;
         let added = links.len();
+        let mut new_jobs = Vec::with_capacity(added);
         for url in links {
             let id = st.next_id;
             st.next_id += 1;
-            st.jobs.push(Job {
+            new_jobs.push(Job {
                 id,
                 url: url.clone(),
                 filename: filename_from_url(&url),
@@ -123,6 +404,7 @@ impl Engine {
                 done_chunks: Vec::new(),
                 range_supported: false,
                 status: if auto { Status::Queued } else { Status::Paused },
+                time_queue: false,
                 added_at: now_ts(),
                 completed_at: None,
                 downloaded: 0,
@@ -130,10 +412,104 @@ impl Engine {
                 active_conns: 0,
             });
         }
-        st.set_notice(format!("Added {} link(s) to the queue.", added));
+        if download_now {
+            new_jobs.append(&mut st.jobs);
+            st.jobs = new_jobs;
+            st.set_notice(format!("Downloading {} link(s) now.", added));
+        } else {
+            st.jobs.extend(new_jobs);
+            st.set_notice(format!("Added {} link(s) to the queue.", added));
+        }
         drop(st);
         self.mark_dirty();
         added
+    }
+
+    /// Adds a single link, optionally overriding the file name. Used by the Chrome extension,
+    /// which knows the real download name even when the URL itself has none.
+    pub fn add_link_named(&self, url: &str, filename: Option<&str>, download_now: bool) -> bool {
+        let url = url.trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return false;
+        }
+        let name = filename
+            .map(|n| {
+                let base = n.rsplit(['\\', '/']).next().unwrap_or(n);
+                sanitize_filename(base)
+            })
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| filename_from_url(url));
+        let mut st = self.state.lock().unwrap();
+        let auto = st.config.auto_start || download_now;
+        let id = st.next_id;
+        st.next_id += 1;
+        let job = Job {
+            id,
+            url: url.to_string(),
+            filename: name,
+            final_path: None,
+            total: None,
+            chunk_size: 0,
+            chunks_total: 0,
+            done_chunks: Vec::new(),
+            range_supported: false,
+            status: if auto { Status::Queued } else { Status::Paused },
+            time_queue: false,
+            added_at: now_ts(),
+            completed_at: None,
+            downloaded: 0,
+            speed: 0,
+            active_conns: 0,
+        };
+        if download_now {
+            st.jobs.insert(0, job);
+            st.set_notice("Downloading the link from Chrome now.");
+        } else {
+            st.jobs.push(job);
+            st.set_notice("Added the link from Chrome to the queue.");
+        }
+        drop(st);
+        self.mark_dirty();
+        true
+    }
+
+    /// Starts the loopback HTTP bridge used by the bundled Chrome extension. It listens only
+    /// on 127.0.0.1 and records the chosen port on the state so the UI can show it.
+    fn start_extension_server(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        self.rt.spawn(async move {
+            let mut bound = None;
+            for offset in 0..EXT_PORT_TRIES {
+                let port = EXT_BASE_PORT + offset;
+                if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+                    bound = Some((listener, port));
+                    break;
+                }
+            }
+            let Some((listener, port)) = bound else {
+                if let Some(e) = weak.upgrade() {
+                    e.state
+                        .lock()
+                        .unwrap()
+                        .set_error("Could not start the Chrome extension bridge: no free local port.");
+                }
+                return;
+            };
+            if let Some(e) = weak.upgrade() {
+                e.state.lock().unwrap().extension_port = port;
+            }
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    continue;
+                };
+                let Some(e) = weak.upgrade() else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    ext_handle(&mut stream, &e).await;
+                });
+            }
+        });
     }
 
     pub fn pause_job(&self, id: u64) {
@@ -153,6 +529,65 @@ impl Engine {
             if !j.status.is_active() && j.status != Status::Completed && j.status != Status::Queued {
                 j.status = Status::Queued;
             }
+        }
+        drop(st);
+        self.mark_dirty();
+    }
+
+    /// Moves a job into the scheduled Time queue so it downloads inside the armed window
+    /// instead of right now. If a Time session is already running, it is queued immediately.
+    pub fn add_to_time_queue(&self, id: u64) {
+        let mut st = self.state.lock().unwrap();
+        let now = Local::now();
+        let running_window = st
+            .session
+            .as_ref()
+            .and_then(|s| s.end_at)
+            .map(|e| e > now)
+            .unwrap_or(false);
+        let armed = st.armed_for;
+        let armed_end = st.armed_end;
+        let mut found = false;
+        if let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) {
+            found = true;
+            j.time_queue = true;
+            if j.status != Status::Completed {
+                j.status = if running_window { Status::Queued } else { Status::Paused };
+                j.speed = 0;
+                j.active_conns = 0;
+            }
+        }
+        if found {
+            let msg = if running_window {
+                "Added to the Time queue. The current Time window is running, so it starts now.".to_string()
+            } else if let Some(w) = armed {
+                let until = armed_end
+                    .map(|e| format!(" until {}", e.format("%H:%M")))
+                    .unwrap_or_default();
+                format!(
+                    "Added to the Time queue. It downloads from {}{}.",
+                    w.format("%Y-%m-%d %H:%M"),
+                    until
+                )
+            } else {
+                "Added to the Time queue. Set the time in Time and press Start.".to_string()
+            };
+            st.set_notice(msg);
+        }
+        drop(st);
+        self.mark_dirty();
+    }
+
+    /// Removes a job from the scheduled Time queue and leaves it paused.
+    pub fn remove_from_time_queue(&self, id: u64) {
+        let mut st = self.state.lock().unwrap();
+        let mut found = false;
+        if let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) {
+            j.time_queue = false;
+            found = true;
+        }
+        if found {
+            st.set_notice("Removed from the Time queue. Use Resume to download it now.");
         }
         drop(st);
         self.mark_dirty();
@@ -220,7 +655,13 @@ impl Engine {
         *self.prev_iface.lock().unwrap() = Instant::now();
     }
 
-    pub fn arm_schedule(&self, when: DateTime<Local>, action: PowerAction, stop_after: Option<u32>) -> Result<(), String> {
+    pub fn arm_schedule(
+        &self,
+        when: DateTime<Local>,
+        end_at: DateTime<Local>,
+        action: PowerAction,
+        daily: bool,
+    ) -> Result<(), String> {
         let flag = self.wake_flag.clone();
         let timer = sys::WakeTimer::arm(when, move || {
             flag.store(true, Ordering::SeqCst);
@@ -228,57 +669,35 @@ impl Engine {
         *self.wake.lock().unwrap() = Some(timer);
         let mut st = self.state.lock().unwrap();
         st.armed_for = Some(when);
+        st.armed_end = Some(end_at);
         st.armed_action = action;
-        st.armed_stop_after = stop_after;
+        st.armed_daily = daily;
+        // An old session's pending power action must not fire after re-arming.
+        *self.pending_power.lock().unwrap() = None;
         st.set_notice(format!(
-            "Wake timer armed for {}. Keep TaKaDL running (minimized is fine).",
-            when.format("%Y-%m-%d %H:%M:%S")
+            "Schedule armed: downloads run from {} until {}. Keep TaKaDL running (minimized is fine).",
+            when.format("%Y-%m-%d %H:%M"),
+            end_at.format("%Y-%m-%d %H:%M")
         ));
         drop(st);
         self.save_now();
         Ok(())
     }
 
+    /// Stops the wake timer and cancels any automatic power action waiting to run.
     pub fn disarm_schedule(&self) {
         // Drop the timer first, then ignore any wake signal that raced with cancellation.
         self.wake.lock().unwrap().take();
         self.wake_flag.store(false, Ordering::SeqCst);
-        let mut st = self.state.lock().unwrap();
-        st.armed_for = None;
-        st.set_notice("Wake timer cancelled.");
-        drop(st);
-        self.save_now();
-    }
-
-    /// Starts the whole queue immediately and applies the chosen power action once it finishes.
-    pub fn start_now(&self, action: PowerAction, stop_after: Option<u32>) {
-        let mut st = self.state.lock().unwrap();
-        if !st.jobs.iter().any(|j| j.status != Status::Completed) {
-            st.set_error("Nothing to start: the queue has no unfinished downloads.");
-            return;
-        }
-        for j in st.jobs.iter_mut() {
-            if j.status != Status::Completed {
-                j.status = Status::Queued;
-            }
-        }
-        st.session = Some(Session {
-            started: Local::now(),
-            action,
-            stop_after_minutes: stop_after,
-        });
-        st.set_notice(format!("Queue started. Power action when finished: {}.", action.label()));
-        drop(st);
-        self.mark_dirty();
-    }
-
-    pub fn cancel_session(&self) {
         *self.pending_power.lock().unwrap() = None;
         let mut st = self.state.lock().unwrap();
+        st.armed_for = None;
+        st.armed_end = None;
+        st.armed_daily = false;
         st.session = None;
-        st.set_notice("Automatic power action cancelled.");
+        st.set_notice("Schedule stopped. Automatic power action cancelled.");
         drop(st);
-        self.mark_dirty();
+        self.save_now();
     }
 
     fn tick(self: &Arc<Self>) {
@@ -297,24 +716,64 @@ impl Engine {
         // Wake timer fired.
         if self.wake_flag.swap(false, Ordering::SeqCst) {
             self.wake.lock().unwrap().take();
-            let mut st = self.state.lock().unwrap();
-            let action = st.armed_action;
-            let stop_after = st.armed_stop_after;
-            st.armed_for = None;
-            for j in st.jobs.iter_mut() {
-                if j.status != Status::Completed {
-                    j.status = Status::Queued;
+            let (action, end_at, daily, next_when, next_end, was_armed) = {
+                let st = self.state.lock().unwrap();
+                let next_when = st.armed_for.map(|w| w + chrono::Duration::days(1));
+                let next_end = st.armed_end.map(|e| e + chrono::Duration::days(1));
+                (
+                    st.armed_action,
+                    st.armed_end.unwrap_or_else(|| Local::now() + chrono::Duration::hours(1)),
+                    st.armed_daily,
+                    next_when,
+                    next_end,
+                    st.armed_for.is_some(),
+                )
+            };
+            if was_armed {
+                // For a daily schedule, arm tomorrow's timer right away so the PC can wake again
+                // even after this session puts it to sleep.
+                let mut rearm_err: Option<String> = None;
+                if daily {
+                    if let (Some(nw), Some(ne)) = (next_when, next_end) {
+                        let flag = self.wake_flag.clone();
+                        match sys::WakeTimer::arm(nw, move || {
+                            flag.store(true, Ordering::SeqCst);
+                        }) {
+                            Ok(timer) => {
+                                *self.wake.lock().unwrap() = Some(timer);
+                                let mut st = self.state.lock().unwrap();
+                                st.armed_for = Some(nw);
+                                st.armed_end = Some(ne);
+                            }
+                            Err(e) => rearm_err = Some(format!("Could not arm tomorrow's wake timer: {}", e)),
+                        }
+                    }
+                } else {
+                    let mut st = self.state.lock().unwrap();
+                    st.armed_for = None;
+                    st.armed_end = None;
                 }
+                let mut st = self.state.lock().unwrap();
+                let n = start_time_jobs(&mut st);
+                st.session = Some(Session {
+                    started: Local::now(),
+                    action,
+                    end_at: Some(end_at),
+                });
+                let msg = format!(
+                    "Scheduled start at {}. Starting {} Time queue download(s); stop time {}.",
+                    Local::now().format("%H:%M:%S"),
+                    n,
+                    end_at.format("%H:%M")
+                );
+                if let Some(e) = rearm_err {
+                    st.set_error(e);
+                } else {
+                    st.set_notice(msg);
+                }
+                drop(st);
+                self.mark_dirty();
             }
-            let n = st.jobs.iter().filter(|j| j.status == Status::Queued).count();
-            st.session = Some(Session {
-                started: Local::now(),
-                action,
-                stop_after_minutes: stop_after,
-            });
-            st.set_notice(format!("Wake timer fired at {}. Starting {} download(s).", Local::now().format("%H:%M:%S"), n));
-            drop(st);
-            self.mark_dirty();
         }
 
         // Cancel workers whose job is no longer active (paused, removed, ...).
@@ -410,28 +869,27 @@ impl Engine {
             let mut st = self.state.lock().unwrap();
             let mut trigger: Option<(PowerAction, String)> = None;
             if let Some(session) = st.session.clone() {
-                let elapsed = Local::now().signed_duration_since(session.started).num_seconds();
-                if let Some(limit) = session.stop_after_minutes {
-                    if elapsed >= limit as i64 * 60 {
+                if let Some(end_at) = session.end_at {
+                    if Local::now() >= end_at {
                         for j in st.jobs.iter_mut() {
                             if j.status.is_pending() {
                                 j.status = Status::Paused;
                             }
                         }
-                        trigger = Some((session.action, format!("Time limit of {} minute(s) reached. Queue paused.", limit)));
+                        trigger = Some((
+                            session.action,
+                            format!("Stop time {} reached. Downloads paused.", end_at.format("%H:%M")),
+                        ));
                     }
                 }
                 if trigger.is_none() {
-                    // A paused or pending item blocks completion. Failed items count as finished
-                    // attempts so a broken link cannot stop the PC from sleeping forever.
-                    let blocked = st.jobs.iter().any(|j| j.status.is_pending() || j.status == Status::Paused);
-                    if !st.jobs.is_empty() && !blocked {
-                        let completed = st.jobs.iter().filter(|j| j.status == Status::Completed).count();
-                        let failed = st.jobs.iter().filter(|j| matches!(j.status, Status::Error(_))).count();
+                    // Only jobs placed in the Time queue decide when the session is done. A
+                    // paused download that the user left alone must not keep the PC awake.
+                    if let Some((completed, failed)) = time_session_summary(&st) {
                         let reason = if failed > 0 {
-                            format!("Queue finished ({} completed, {} failed).", completed, failed)
+                            format!("Time queue finished ({} completed, {} failed).", completed, failed)
                         } else {
-                            format!("Queue finished ({} completed).", completed)
+                            format!("Time queue finished ({} completed).", completed)
                         };
                         trigger = Some((session.action, reason));
                     }
@@ -517,6 +975,37 @@ impl Engine {
             engine.running.lock().unwrap().remove(&id);
         });
     }
+}
+
+/// Puts unfinished Time-queue jobs into the queue when the scheduled window opens.
+/// Other jobs (paused, active, completed) are left untouched.
+fn start_time_jobs(st: &mut State) -> usize {
+    let mut started = 0;
+    for j in st.jobs.iter_mut() {
+        if j.time_queue && j.status != Status::Completed {
+            j.status = Status::Queued;
+            started += 1;
+        }
+    }
+    started
+}
+
+/// Returns (completed, failed) once the Time queue has at least one job, none of its
+/// jobs is still paused, and nothing is pending anymore. Plain paused downloads are
+/// ignored, so they cannot keep a scheduled session (and the PC) awake.
+fn time_session_summary(st: &State) -> Option<(usize, usize)> {
+    let timed: Vec<&Job> = st.jobs.iter().filter(|j| j.time_queue).collect();
+    if timed.is_empty() {
+        return None;
+    }
+    let pending = st.jobs.iter().any(|j| j.status.is_pending());
+    let timed_paused = timed.iter().any(|j| j.status == Status::Paused);
+    if pending || timed_paused {
+        return None;
+    }
+    let completed = timed.iter().filter(|j| j.status == Status::Completed).count();
+    let failed = timed.iter().filter(|j| matches!(j.status, Status::Error(_))).count();
+    Some((completed, failed))
 }
 
 fn short_err(s: &str) -> String {
@@ -1074,4 +1563,86 @@ fn finalize_file(engine: &Engine, id: u64, temp_path: &PathBuf, final_path: &Pat
         }
     });
     engine.mark_dirty();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(id: u64, status: Status, time_queue: bool) -> Job {
+        Job {
+            id,
+            url: format!("https://example.com/{}.bin", id),
+            filename: format!("{}.bin", id),
+            final_path: None,
+            total: None,
+            chunk_size: 0,
+            chunks_total: 0,
+            done_chunks: Vec::new(),
+            range_supported: false,
+            status,
+            time_queue,
+            added_at: 0,
+            completed_at: None,
+            downloaded: 0,
+            speed: 0,
+            active_conns: 0,
+        }
+    }
+
+    #[test]
+    fn time_window_starts_only_time_queue_jobs() {
+        let mut st = State::default();
+        st.jobs = vec![
+            job(1, Status::Paused, true),
+            job(2, Status::Paused, false),
+            job(3, Status::Completed, true),
+            job(4, Status::Error("boom".into()), true),
+            job(5, Status::Downloading, false),
+        ];
+        assert_eq!(start_time_jobs(&mut st), 2);
+        assert_eq!(st.jobs[0].status, Status::Queued);
+        assert_eq!(st.jobs[1].status, Status::Paused);
+        assert_eq!(st.jobs[2].status, Status::Completed);
+        assert_eq!(st.jobs[3].status, Status::Queued);
+        assert_eq!(st.jobs[4].status, Status::Downloading);
+    }
+
+    #[test]
+    fn paused_regular_download_does_not_block_time_session() {
+        let mut st = State::default();
+        st.jobs = vec![job(1, Status::Paused, false)];
+        assert_eq!(time_session_summary(&st), None, "nothing scheduled yet");
+
+        st.jobs.push(job(2, Status::Downloading, true));
+        assert_eq!(time_session_summary(&st), None, "scheduled job still running");
+
+        st.jobs[1].status = Status::Paused;
+        assert_eq!(time_session_summary(&st), None, "scheduled job paused mid-window");
+
+        st.jobs[1].status = Status::Completed;
+        assert_eq!(time_session_summary(&st), Some((1, 0)));
+
+        st.jobs.push(job(3, Status::Error("timeout".into()), true));
+        assert_eq!(time_session_summary(&st), Some((1, 1)));
+
+        st.jobs.push(job(4, Status::Queued, false));
+        assert_eq!(time_session_summary(&st), None, "a different download is still active");
+    }
+
+    #[test]
+    fn extension_bridge_only_allows_extension_and_loopback_origins() {
+        assert!(ext_cors_origin("chrome-extension://abcdefghijklmnop").is_some());
+        assert!(ext_cors_origin("http://127.0.0.1:37127").is_some());
+        assert!(ext_cors_origin("http://localhost:37127").is_some());
+        assert!(ext_cors_origin("https://evil.example").is_none());
+        assert!(ext_cors_origin("").is_none());
+    }
+
+    #[test]
+    fn extension_filename_override_keeps_only_the_base_name() {
+        let name = sanitize_filename(r"C:\Users\TaKa\Downloads\Chrome\report-final.pdf".rsplit(['\\', '/']).next().unwrap());
+        assert_eq!(name, "report-final.pdf");
+        assert_eq!(sanitize_filename(".."), "download.bin");
+    }
 }

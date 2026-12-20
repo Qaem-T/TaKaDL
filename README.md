@@ -12,15 +12,34 @@ A lightweight, native Windows download manager written in Rust. Small footprint,
 - **Graceful fallback** — servers that ignore `Range` (e.g. some CDN speed-test endpoints) are downloaded as a single stream; flaky adapters retry 5 times and drop out while the others keep going.
 - **One-paste bulk links** — paste any text with one or many links; every `http(s)` URL is detected at once (duplicates and surrounding punctuation are handled).
 - **Queue controls** — sequential or concurrent downloads (1–5 at a time), per-network connection count (1–12), auto-start toggle, Start all / Pause all.
-- **Wake from sleep, then Sleep / Hibernate / Shut down** — arm a local date + time; the app uses a Windows waitable timer with resume support, starts the whole queue, then runs the chosen power action when the queue finishes or a time limit is reached. It runs as standard user; arming the timer and performing power actions need elevation, and the UI has a **Restart as administrator** button.
+- **Add to Time queue** — every paused (or failed) download has an **Add to Time queue** button. Files placed there stay paused and are downloaded only inside the armed **Time** window, so something you started with **Download now** and paused by mistake can wait for the scheduled time instead of running now. Use **Remove from Time** to take it out again. Paused downloads that are not in the Time queue never start on their own and do not keep the PC awake.
+- **Time window** — the **Time** section in Settings takes a date (or **Every day**) plus **Start time** and **End time**. The app uses a Windows waitable timer with resume support, starts the Time queue at the start time, stops at the end time, and runs the chosen power action when the Time queue finishes inside that window or when the end time is reached. Settings start hidden; use **Settings** / **Hide settings** in the header to show or hide the panel.
+- **Start with Windows** — the **General** panel has a toggle that starts TaKaDL automatically when you sign in, minimized to a taskbar button so the window does not pop up. It can be switched off at any time.
+- **Light and dark theme** — the moon/sun button in the header switches between the dark theme and a light theme. The choice is saved immediately, so the app opens in the theme you left it in.
+- **Settings that save themselves** — every change (theme, download folder, concurrency, adapters, Windows startup, Time schedule form) is written to `state.json` right away and restored on the next launch. There is no Save button.
+- **Installer with folder and shortcut choices** — `TaKaDL-Setup-<version>.exe` installs the whole app into one clean `TaKaDL` folder. It lets you choose the install folder and whether to create a Start Menu shortcut and a Desktop shortcut.
+- **Chrome extension** — the installer also ships a small Chrome extension in the `extension` folder. Load it once in Chrome, and every download link you click opens a small window that sends the link to TaKaDL (auto-filled, with **Add to queue** and **Download now**). The app shows a short first-run card that explains how to install it.
+- **Elevation without repeated prompts** — the first launch asks Windows once to register a Scheduled Task with highest privileges. Every later launch, and the optional sign-in autostart, runs through that task, so no further administrator prompt appears. No manifest `requireAdministrator` flag is used.
 - **Small and fast** — Rust + `eframe`/`egui` (OpenGL), `reqwest` + `tokio`, JSON persistence instead of SQLite. Release builds use fat LTO and are stripped.
 
 ## Usage
 
-1. Download `TaKaDL.exe` from the [latest release](../../releases/latest) and run it. No installer is required.
-2. Paste one or more links into **Add links** and press **Add all links** (or just Start if auto-start is on).
-3. Watch progress per job: status, speed, percentage, and action buttons (Open, Open folder, Remove, Retry).
-4. Optional: pick the download folder, concurrency, which adapters to use, and a wake schedule in the right-hand panel.
+1. Download **`TaKaDL-Setup-<version>.exe`** from the [latest release](../../releases/latest) and run it. Choose where to install (TaKaDL always keeps its files inside one folder named `TaKaDL`), tick or clear the Start Menu and Desktop shortcut boxes, and finish. Prefer a portable copy? Download `TaKaDL.exe` instead and run it from anywhere. The very first launch asks for administrator approval once; after that TaKaDL starts without prompts.
+2. Paste one or more links into **Add links** and press **Add link** (it reads **Add all links (N)** when several are detected), or just Start if auto-start is on. **Download now** adds the pasted links to the top of the queue and starts them immediately even when auto-start is off.
+3. Optional: use **Change folder** beside the buttons to choose where new downloads are saved.
+4. Watch progress per job: status, speed, percentage, and action buttons (Open, Open folder, Pause, Resume, Remove). If you pressed **Download now** but changed your mind, press **Pause** and then **Add to Time queue** on that card; it will download only during the Time window you set.
+5. Optional: open the right-hand panel with **Settings** and pick the download folder, concurrency, which adapters to use, Windows startup, and the **Time** schedule. Press **Hide settings** to close it again. Everything you change is saved at once; the moon/sun button in the header flips the theme.
+
+### Chrome extension
+
+TaKaDL can take over the downloads you start in Google Chrome:
+
+1. On the first launch, TaKaDL shows a card called **Download from Chrome too**. Press **Show extension folder**, then **Open chrome://extensions**.
+2. In Chrome, turn on **Developer mode** (top right), click **Load unpacked**, and choose the `extension` folder that is next to `TaKaDL.exe`. Using the portable exe instead? Download `TaKaDL-extension-<version>.zip` from the release, extract it, and load that folder.
+3. Click any download link in Chrome. TaKaDL cancels Chrome's own download and opens a small window with the link already filled in: **Add to queue**, **Download now**, or **Let Chrome download**.
+4. You can also right-click any link or image and choose **Add link to TaKaDL**, or click the TaKaDL toolbar icon to paste several links at once.
+
+The extension talks to TaKaDL over `127.0.0.1` only (ports 37127 and up) and only while TaKaDL is running. The **Chrome extension** section in Settings shows the port and whether the extension is connected, and can show the intro card again.
 
 ### Command line
 
@@ -33,17 +52,20 @@ TaKaDL.exe --list-interfaces    # list adapters currently usable for aggregation
 
 | What | Where |
 | --- | --- |
-| Settings, queue, wake schedule | `%APPDATA%\TaKaDL\state.json` (plus `.bak`) |
+| Jobs, settings, download queue | `%APPDATA%\TaKaDL\state.json` (plus `.bak`); an armed schedule lives in memory while the app runs |
+| Elevated launcher and optional sign-in autostart | Windows Task Scheduler tasks `TaKaDL Elevated` and `TaKaDL Autostart` |
+| Chrome extension bridge | `127.0.0.1` port 37127 (next free port if busy), while TaKaDL is running |
 | Downloads | `%USERPROFILE%\Downloads\TaKaDL` by default (configurable) |
 | Partial downloads | `<target>.takadl` next to the final file, removed on completion/removal |
 
 ## Wake timer notes
 
 - Wake timers rely on the Windows firmware/OS supporting wake from sleep. Hibernation wake works through the same timer; some laptops need "Allow wake timers" enabled in Power Options.
-- Arming the timer requires administrator rights (the app enables `SeShutdownPrivilege` in its own elevated process). Use **Restart as administrator** in the app.
-- Windows cannot wake a fully shut-down machine with this timer. Use **Sleep** or **Hibernate** as the action before leaving.
-- After waking, the queue is started automatically; when every job is finished (and none is paused) the chosen power action runs. Failed jobs count as finished attempts and are reported in the status message, so one broken link does not keep the PC awake forever. If a time limit is set, pending jobs are paused and the action runs after the time limit elapses.
-- Closing the window while downloads are active or a schedule is armed minimizes the app to the taskbar; use **Exit** to really quit.
+- TaKaDL always runs elevated. The first launch registers a hidden **TaKaDL Elevated** Scheduled Task (highest privileges, interactive user) through a one-time UAC prompt; direct launches and the optional **TaKaDL Autostart** logon task reuse it, so they never show UAC again. If the exe is moved, the first launch from the new path asks once to refresh the task. **Start** arms the schedule and **Stop** cancels both the timer and any waiting power action.
+- Pick **Date** for a one-off night or **Every day** to repeat; with **Every day** the date box is dimmed and the next occurrence is used. End time can be earlier than start time, which means the window runs past midnight.
+- Only downloads added to the Time queue start when the Time window opens; plain paused items are left alone. If every Time queue download finishes before the end time (none failed or paused), the chosen power action runs right away. At the end time any unfinished downloads are paused and the power action runs. **Do nothing** keeps the PC on. So the next **Every day** run continues from where downloads were paused.
+- In **Every day** mode the next day's timer is armed as soon as the current one fires, so the laptop can wake again after sleeping.
+- Closing the window while downloads are active or a schedule is armed minimizes the app to the taskbar; open **Settings** and press **Exit TaKaDL** to really quit.
 
 ## Build from source
 
@@ -62,6 +84,23 @@ cargo build --release
 ```
 
 Run unit tests with `cargo test`.
+
+### Build the installer
+
+The installer is an [Inno Setup](https://jrsoftware.org/isinfo.php) script at `installer\TaKaDL.iss`. After a release build, copy the exe into `dist` and compile:
+
+```powershell
+New-Item -ItemType Directory -Force dist | Out-Null
+Copy-Item target\release\TaKaDL.exe dist\TaKaDL.exe -Force
+& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\TaKaDL.iss
+# output: dist\TaKaDL-Setup-<version>.exe
+```
+
+Update `MyAppVersion` in `installer\TaKaDL.iss` when you bump the version in `Cargo.toml`, then attach `TaKaDL-Setup-<version>.exe` to the GitHub release alongside `TaKaDL.exe`. The installer also copies the whole `extension\` folder into `{app}\extension` and uninstalls it again. For portable-exe users, zip the extension too:
+
+```powershell
+Compress-Archive -Path extension\* -DestinationPath dist\TaKaDL-extension-<version>.zip -Force
+```
 
 ## Limitations
 

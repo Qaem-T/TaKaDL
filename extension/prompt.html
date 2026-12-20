@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Add link to TaKaDL</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body class="popup">
+    <div class="wrap">
+      <h1>Add link to TaKaDL</h1>
+      <p class="sub" id="subtitle">Chrome started a download. Choose what TaKaDL should do with it.</p>
+
+      <label for="url">Link</label>
+      <input id="url" type="text" spellcheck="false" autocomplete="off" />
+
+      <label for="filename">File name</label>
+      <input id="filename" type="text" spellcheck="false" autocomplete="off" />
+
+      <div class="row">
+        <button id="add" class="primary">Add to queue</button>
+        <button id="now">Download now</button>
+        <button id="keep" class="ghost">Let Chrome download</button>
+      </div>
+
+      <div class="status" id="status">Checking TaKaDL...</div>
+    </div>
+    <script src="prompt.js"></script>
+  </body>
+</html>

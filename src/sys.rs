@@ -329,3 +329,235 @@ pub fn perform_power_action(action: PowerAction) -> Result<(), String> {
         },
     }
 }
+
+/// Opens the native Windows folder picker and returns the chosen directory.
+pub fn pick_folder(initial: &std::path::Path) -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+    use windows_sys::Win32::UI::Shell::{SHBrowseForFolderW, SHGetPathFromIDListW, BROWSEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+    const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
+    const BIF_EDITBOX: u32 = 0x0010;
+    const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
+    const BFFM_INITIALIZED: i32 = 1;
+    const BFFM_SETSELECTIONW: u32 = 0x0400 + 103;
+
+    unsafe extern "system" fn callback(hwnd: *mut c_void, msg: u32, _lparam: isize, data: isize) -> i32 {
+        if msg == BFFM_INITIALIZED as u32 {
+            SendMessageW(hwnd, BFFM_SETSELECTIONW, 1, data);
+        }
+        0
+    }
+
+    let to_wide = |s: &std::ffi::OsStr| -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let initial_w = to_wide(initial.as_os_str());
+    let title_w = to_wide(std::ffi::OsStr::new("Choose download folder"));
+
+    unsafe {
+        let _ = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let mut display = [0u16; 260];
+        let bi = BROWSEINFOW {
+            hwndOwner: std::ptr::null_mut(),
+            pidlRoot: std::ptr::null_mut(),
+            pszDisplayName: display.as_mut_ptr(),
+            lpszTitle: title_w.as_ptr(),
+            ulFlags: BIF_RETURNONLYFSDIRS | BIF_EDITBOX | BIF_NEWDIALOGSTYLE,
+            lpfn: Some(callback),
+            lParam: initial_w.as_ptr() as isize,
+            iImage: 0,
+        };
+        let pidl = SHBrowseForFolderW(&bi);
+        if pidl.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 32768];
+        let ok = SHGetPathFromIDListW(pidl, buf.as_mut_ptr()) != 0;
+        CoTaskMemFree(pidl as *const c_void);
+        if !ok {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        if len == 0 {
+            return None;
+        }
+        Some(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+    }
+}
+
+/// Opens a file, folder or URL with the Windows shell (default browser for http links).
+pub fn open_with_shell(target: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let op = to_wide("open");
+    let file = to_wide(target);
+    let h = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+        )
+    };
+    if h as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!("Windows could not open {}", target))
+    }
+}
+
+/// Folder with the bundled Chrome extension, when TaKaDL was installed by the installer.
+pub fn extension_dir() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.join("extension");
+    if dir.join("manifest.json").exists() {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+/// Opens `chrome://extensions` in Google Chrome, falling back to the shell.
+pub fn open_chrome_extensions() -> Result<(), String> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(key) {
+            candidates.push(std::path::PathBuf::from(base).join("Google/Chrome/Application/chrome.exe"));
+        }
+    }
+    for c in candidates {
+        if c.exists() {
+            if std::process::Command::new(&c).arg("chrome://extensions").spawn().is_ok() {
+                return Ok(());
+            }
+        }
+    }
+    open_with_shell("chrome://extensions")
+}
+
+const NO_WINDOW: u32 = 0x0800_0000;
+
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn run_hidden(program: &str, args: &[&str]) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new(program)
+        .args(args)
+        .creation_flags(NO_WINDOW)
+        .output()
+        .map_err(|e| format!("could not start {}: {}", program, e))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if out.status.success() {
+        Ok(text)
+    } else {
+        let msg = text.trim().to_string();
+        Err(if msg.is_empty() { format!("{} exited with {}", program, out.status) } else { msg })
+    }
+}
+
+fn run_powershell(script: &str) -> Result<(), String> {
+    run_hidden(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-Command", script],
+    )
+    .map(|_| ())
+}
+
+const LAUNCHER_TASK: &str = "TaKaDL Elevated";
+const AUTOSTART_TASK: &str = "TaKaDL Autostart";
+
+fn task_exists(name: &str) -> bool {
+    run_hidden("schtasks", &["/Query", "/TN", name]).is_ok()
+}
+
+/// True when the hidden elevated-launcher task already exists for this exact exe path, so no
+/// UAC prompt is needed. A moved/renamed exe refreshes the task once.
+pub fn launcher_task_exists() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let needle = exe.to_string_lossy().to_lowercase();
+    match run_hidden("schtasks", &["/Query", "/TN", LAUNCHER_TASK, "/XML"]) {
+        Ok(xml) => xml.to_lowercase().contains(&needle),
+        Err(_) => false,
+    }
+}
+
+/// Runs the elevated launcher task. The task has no trigger and starts TaKaDL with the
+/// highest privileges available to the signed-in user, without a UAC prompt.
+pub fn run_launcher_task() -> Result<(), String> {
+    run_hidden("schtasks", &["/Run", "/TN", LAUNCHER_TASK]).map(|_| ())
+}
+
+/// Registers (or refreshes) the elevated launcher task. Needs an elevated process; called
+/// from the one-time `--setup` helper after the user approves elevation.
+pub fn create_launcher_task() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("could not find TaKaDL.exe: {}", e))?;
+    let exe = ps_quote(&exe.to_string_lossy());
+    let script = format!(
+        "$ErrorActionPreference='Stop'; \
+         $user=[Security.Principal.WindowsIdentity]::GetCurrent().Name; \
+         $action=New-ScheduledTaskAction -Execute {exe} -Argument '--elevated'; \
+         $principal=New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest; \
+         $settings=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; \
+         Register-ScheduledTask -TaskName '{LAUNCHER_TASK}' -Action $action -Principal $principal -Settings $settings -Force | Out-Null"
+    );
+    run_powershell(&script)
+}
+
+/// Creates or removes the elevated logon task that starts TaKaDL minimized in the taskbar.
+pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
+    if !enabled {
+        if !task_exists(AUTOSTART_TASK) {
+            return Ok(());
+        }
+        return run_hidden("schtasks", &["/Delete", "/TN", AUTOSTART_TASK, "/F"]).map(|_| ());
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("could not find TaKaDL.exe: {}", e))?;
+    let exe = ps_quote(&exe.to_string_lossy());
+    let script = format!(
+        "$ErrorActionPreference='Stop'; \
+         $user=[Security.Principal.WindowsIdentity]::GetCurrent().Name; \
+         $action=New-ScheduledTaskAction -Execute {exe} -Argument '--startup --elevated'; \
+         $trigger=New-ScheduledTaskTrigger -AtLogOn -User $user; \
+         $principal=New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest; \
+         $settings=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; \
+         Register-ScheduledTask -TaskName '{AUTOSTART_TASK}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null"
+    );
+    run_powershell(&script)
+}
+
+/// Minimizes TaKaDL's own window straight to a taskbar button, without activating it.
+/// Called once during window creation for `--startup` so the normal window position is kept
+/// and clicking the taskbar button restores the window on screen.
+pub fn minimize_window_now() {
+    let title: Vec<u16> = "TaKaDL\0".encode_utf16().collect();
+    let my_pid = std::process::id();
+    unsafe {
+        let hwnd = windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(
+            std::ptr::null(),
+            title.as_ptr(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        let mut pid: u32 = 0;
+        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == my_pid {
+            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                hwnd,
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_MINIMIZE,
+            );
+        }
+    }
+}

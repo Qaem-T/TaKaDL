@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>TaKaDL</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body class="popup">
+    <div class="wrap">
+      <h1>TaKaDL</h1>
+      <p class="sub">Paste one or more links, or use the right-click menu on any link.</p>
+
+      <textarea id="links" placeholder="https://example.com/file.zip" spellcheck="false"></textarea>
+
+      <div class="row">
+        <button id="add" class="primary">Add to queue</button>
+        <button id="now">Download now</button>
+      </div>
+
+      <div class="check">
+        <input id="intercept" type="checkbox" checked />
+        <label for="intercept" style="margin: 0">Send Chrome downloads to TaKaDL</label>
+      </div>
+
+      <div class="row">
+        <button id="openApp" class="ghost">Open TaKaDL</button>
+      </div>
+
+      <div class="status" id="status">Checking TaKaDL...</div>
+    </div>
+    <script src="popup.js"></script>
+  </body>
+</html>

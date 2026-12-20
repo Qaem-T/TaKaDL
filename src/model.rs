@@ -87,6 +87,9 @@ pub struct Job {
     pub range_supported: bool,
     #[serde(default)]
     pub status: Status,
+    /// Waiting for the scheduled Time window instead of downloading right away.
+    #[serde(default)]
+    pub time_queue: bool,
     #[serde(default)]
     pub added_at: i64,
     #[serde(default)]
@@ -139,6 +142,32 @@ pub struct Config {
     pub connections_per_network: usize,
     pub disabled_interfaces: Vec<String>,
     pub auto_start: bool,
+    /// Launch TaKaDL minimized when Windows signs in (stored as a scheduled task).
+    #[serde(default)]
+    pub autostart: bool,
+    /// Light theme selected with the moon/sun button.
+    #[serde(default)]
+    pub light_theme: bool,
+    /// Time section open state and its saved form values.
+    #[serde(default)]
+    pub wake_open: bool,
+    #[serde(default)]
+    pub sched_date: String,
+    #[serde(default)]
+    pub sched_start: String,
+    #[serde(default)]
+    pub sched_end: String,
+    #[serde(default)]
+    pub sched_daily: bool,
+    #[serde(default = "default_schedule_power_action")]
+    pub power_action: PowerAction,
+    /// The first-run card that suggests installing the Chrome extension was dismissed.
+    #[serde(default)]
+    pub extension_prompt_seen: bool,
+}
+
+fn default_schedule_power_action() -> PowerAction {
+    PowerAction::Sleep
 }
 
 impl Default for Config {
@@ -149,6 +178,15 @@ impl Default for Config {
             connections_per_network: 4,
             disabled_interfaces: Vec::new(),
             auto_start: true,
+            autostart: false,
+            light_theme: false,
+            wake_open: false,
+            sched_date: String::new(),
+            sched_start: String::new(),
+            sched_end: String::new(),
+            sched_daily: false,
+            power_action: PowerAction::Sleep,
+            extension_prompt_seen: false,
         }
     }
 }
@@ -179,13 +217,23 @@ pub struct Persisted {
     pub next_id: u64,
     #[serde(default)]
     pub config: Config,
+    /// Armed Time schedule, restored automatically the next time TaKaDL opens.
+    #[serde(default)]
+    pub armed_for: Option<chrono::DateTime<chrono::Local>>,
+    #[serde(default)]
+    pub armed_end: Option<chrono::DateTime<chrono::Local>>,
+    #[serde(default)]
+    pub armed_action: PowerAction,
+    #[serde(default)]
+    pub armed_daily: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct Session {
     pub started: chrono::DateTime<chrono::Local>,
     pub action: PowerAction,
-    pub stop_after_minutes: Option<u32>,
+    /// The session stops downloading and applies the power action at this local time.
+    pub end_at: Option<chrono::DateTime<chrono::Local>>,
 }
 
 #[derive(Clone)]
@@ -195,11 +243,17 @@ pub struct State {
     pub config: Config,
     // Runtime-only UI/engine state
     pub armed_for: Option<chrono::DateTime<chrono::Local>>,
+    pub armed_end: Option<chrono::DateTime<chrono::Local>>,
+    pub armed_daily: bool,
     pub armed_action: PowerAction,
-    pub armed_stop_after: Option<u32>,
     pub session: Option<Session>,
     pub notice: Option<String>,
     pub notice_is_error: bool,
+    // Chrome extension bridge (runtime only)
+    pub extension_port: u16,
+    pub extension_last_seen: Option<chrono::DateTime<chrono::Local>>,
+    pub extension_added: u64,
+    pub extension_focus_requested: bool,
 }
 
 impl Default for State {
@@ -209,11 +263,16 @@ impl Default for State {
             next_id: 1,
             config: Config::default(),
             armed_for: None,
+            armed_end: None,
+            armed_daily: false,
             armed_action: PowerAction::None,
-            armed_stop_after: None,
             session: None,
             notice: None,
             notice_is_error: false,
+            extension_port: 0,
+            extension_last_seen: None,
+            extension_added: 0,
+            extension_focus_requested: false,
         }
     }
 }
@@ -224,6 +283,10 @@ impl State {
             jobs: self.jobs.clone(),
             next_id: self.next_id,
             config: self.config.clone(),
+            armed_for: self.armed_for,
+            armed_end: self.armed_end,
+            armed_action: self.armed_action,
+            armed_daily: self.armed_daily,
         }
     }
 
@@ -256,6 +319,10 @@ pub fn load_state() -> State {
         jobs: p.jobs,
         next_id: p.next_id.max(1),
         config: p.config,
+        armed_for: p.armed_for,
+        armed_end: p.armed_end,
+        armed_action: p.armed_action,
+        armed_daily: p.armed_daily && p.armed_for.is_some(),
         ..Default::default()
     };
     if state.jobs.iter().any(|j| j.id >= state.next_id) {
@@ -510,6 +577,35 @@ mod tests {
         reserved.insert(dir.join("file (2).zip"));
         assert_eq!(unique_path_avoiding(&dir, "file.zip", &reserved), dir.join("file (3).zip"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_saved_jobs_default_to_not_in_time_queue() {
+        let job: Job = serde_json::from_str(r#"{"id":7,"url":"https://example.com/a.bin"}"#).unwrap();
+        assert!(!job.time_queue);
+        assert_eq!(job.status, Status::Queued);
+        let flagged: Job =
+            serde_json::from_str(r#"{"id":8,"url":"https://example.com/b.bin","time_queue":true}"#).unwrap();
+        assert!(flagged.time_queue);
+    }
+
+    #[test]
+    fn config_round_trips_theme_and_time_preferences() {
+        let old = r#"{"download_dir":"C:\\Downloads\\TaKaDL","max_concurrent":2,"connections_per_network":4,"disabled_interfaces":[],"auto_start":true}"#;
+        let mut cfg: Config = serde_json::from_str(old).unwrap();
+        assert!(!cfg.light_theme);
+        assert!(!cfg.wake_open);
+        assert_eq!(cfg.power_action, PowerAction::Sleep);
+
+        cfg.light_theme = true;
+        cfg.wake_open = true;
+        cfg.sched_date = "2026-12-25".into();
+        cfg.sched_start = "01:30".into();
+        cfg.sched_end = "05:45".into();
+        cfg.sched_daily = true;
+        cfg.power_action = PowerAction::Shutdown;
+        let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(back, cfg);
     }
 
     #[test]
