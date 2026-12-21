@@ -122,7 +122,7 @@ async fn ext_handle_inner(stream: &mut TcpStream, engine: &Arc<Engine>) -> std::
     let path_only = path.split('?').next().unwrap_or("").to_string();
     match (method.as_str(), path_only.as_str()) {
         ("GET", "/api/ping") => {
-            let (version, queued, active, port, added) = {
+            let (version, queued, active, port, added, download_dir) = {
                 let mut st = engine.state.lock().unwrap();
                 st.extension_last_seen = Some(Local::now());
                 (
@@ -131,6 +131,7 @@ async fn ext_handle_inner(stream: &mut TcpStream, engine: &Arc<Engine>) -> std::
                     st.jobs.iter().filter(|j| j.status.is_active()).count(),
                     st.extension_port,
                     st.extension_added,
+                    st.config.download_dir.to_string_lossy().to_string(),
                 )
             };
             let body = serde_json::json!({
@@ -141,6 +142,7 @@ async fn ext_handle_inner(stream: &mut TcpStream, engine: &Arc<Engine>) -> std::
                 "active": active,
                 "port": port,
                 "added": added,
+                "download_dir": download_dir,
             })
             .to_string();
             ext_reply(stream, "200 OK", "application/json", &body, allowed).await
@@ -160,32 +162,36 @@ async fn ext_handle_inner(stream: &mut TcpStream, engine: &Arc<Engine>) -> std::
             let value: serde_json::Value =
                 serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
             let start_now = value.get("start_now").and_then(|v| v.as_bool()).unwrap_or(false);
-            let mut links: Vec<(String, Option<String>)> = Vec::new();
-            if let Some(arr) = value.get("urls").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if let Some(u) = item.as_str() {
-                        links.push((u.to_string(), None));
-                    }
-                }
-            } else if let Some(u) = value.get("urls").and_then(|v| v.as_str()) {
-                for link in extract_links(u) {
-                    links.push((link, None));
-                }
-            } else if let Some(u) = value.get("url").and_then(|v| v.as_str()) {
-                let name = value
-                    .get("filename")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                links.push((u.to_string(), name));
-            } else if let Some(t) = value.get("text").and_then(|v| v.as_str()) {
-                for link in extract_links(t) {
-                    links.push((link, None));
-                }
-            }
+            let force_queue = value.get("queue").and_then(|v| v.as_bool()).unwrap_or(false);
+            let folder = value
+                .get("folder")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
             let mut added = 0usize;
-            for (u, n) in &links {
-                if engine.add_link_named(u, n.as_deref(), start_now) {
+            if let Some(u) = value.get("url").and_then(|v| v.as_str()) {
+                let name = value.get("filename").and_then(|v| v.as_str()).map(|s| s.to_string());
+                if engine.add_link_named(u, name.as_deref(), start_now, force_queue, folder.clone()) {
                     added += 1;
+                }
+            } else {
+                let mut links: Vec<String> = Vec::new();
+                if let Some(arr) = value.get("urls").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(u) = item.as_str() {
+                            links.push(u.to_string());
+                        }
+                    }
+                } else if let Some(u) = value.get("urls").and_then(|v| v.as_str()) {
+                    links.extend(extract_links(u));
+                } else if let Some(t) = value.get("text").and_then(|v| v.as_str()) {
+                    links.extend(extract_links(t));
+                }
+                for u in links {
+                    if engine.add_link_named(&u, None, start_now, force_queue, None) {
+                        added += 1;
+                    }
                 }
             }
             {
@@ -204,6 +210,28 @@ async fn ext_handle_inner(stream: &mut TcpStream, engine: &Arc<Engine>) -> std::
             }
             engine.mark_dirty();
             let body = serde_json::json!({ "ok": added > 0, "added": added }).to_string();
+            ext_reply(stream, "200 OK", "application/json", &body, allowed).await
+        }
+        ("POST", "/api/pick-folder") => {
+            if !client_header {
+                return ext_reply(
+                    stream,
+                    "403 Forbidden",
+                    "application/json",
+                    "{\"ok\":false,\"error\":\"missing client header\"}",
+                    allowed,
+                )
+                .await;
+            }
+            let start = engine.state.lock().unwrap().config.download_dir.clone();
+            let picked = tokio::task::spawn_blocking(move || sys::pick_folder(&start))
+                .await
+                .ok()
+                .flatten();
+            let body = match picked {
+                Some(p) => serde_json::json!({ "ok": true, "path": p.to_string_lossy() }).to_string(),
+                None => "{\"ok\":false,\"error\":\"cancelled\"}".to_string(),
+            };
             ext_reply(stream, "200 OK", "application/json", &body, allowed).await
         }
         ("POST", "/api/show") => {
@@ -267,7 +295,8 @@ pub struct Engine {
 impl Engine {
     pub fn start() -> Arc<Engine> {
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
+            .thread_stack_size(1024 * 1024)
             .thread_name("takadl-net")
             .enable_all()
             .build()
@@ -380,14 +409,19 @@ impl Engine {
     }
 
     /// Adds links to the queue. With `download_now`, they start immediately even when
-    /// "Start new links automatically" is off, and are placed ahead of waiting items.
+    /// "Start new links automatically" is off, and are placed ahead of waiting items. With
+    /// `force_queue`, they stay paused until the user starts them, whatever the setting says.
     pub fn add_links(&self, text: &str, download_now: bool) -> usize {
+        self.add_links_opts(text, download_now, false)
+    }
+
+    pub fn add_links_opts(&self, text: &str, download_now: bool, force_queue: bool) -> usize {
         let links = extract_links(text);
         if links.is_empty() {
             return 0;
         }
         let mut st = self.state.lock().unwrap();
-        let auto = st.config.auto_start || download_now;
+        let auto = (st.config.auto_start || download_now) && !force_queue;
         let added = links.len();
         let mut new_jobs = Vec::with_capacity(added);
         for url in links {
@@ -398,6 +432,7 @@ impl Engine {
                 url: url.clone(),
                 filename: filename_from_url(&url),
                 final_path: None,
+                save_dir: None,
                 total: None,
                 chunk_size: 0,
                 chunks_total: 0,
@@ -412,22 +447,34 @@ impl Engine {
                 active_conns: 0,
             });
         }
-        if download_now {
+        if download_now && !force_queue {
             new_jobs.append(&mut st.jobs);
             st.jobs = new_jobs;
             st.set_notice(format!("Downloading {} link(s) now.", added));
         } else {
             st.jobs.extend(new_jobs);
-            st.set_notice(format!("Added {} link(s) to the queue.", added));
+            if force_queue {
+                st.set_notice(format!("Added {} link(s) to the queue. Use Start to begin.", added));
+            } else {
+                st.set_notice(format!("Added {} link(s) to the queue.", added));
+            }
         }
         drop(st);
         self.mark_dirty();
         added
     }
 
-    /// Adds a single link, optionally overriding the file name. Used by the Chrome extension,
-    /// which knows the real download name even when the URL itself has none.
-    pub fn add_link_named(&self, url: &str, filename: Option<&str>, download_now: bool) -> bool {
+    /// Adds a single link, optionally overriding the file name and save folder. Used by the
+    /// Chrome extension, which knows the real download name even when the URL itself has none.
+    /// `force_queue` keeps the job paused until the user starts it.
+    pub fn add_link_named(
+        &self,
+        url: &str,
+        filename: Option<&str>,
+        download_now: bool,
+        force_queue: bool,
+        save_dir: Option<PathBuf>,
+    ) -> bool {
         let url = url.trim();
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return false;
@@ -439,8 +486,17 @@ impl Engine {
             })
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| filename_from_url(url));
+        let save_dir = save_dir.and_then(|d| {
+            let d = PathBuf::from(d);
+            if d.as_os_str().is_empty() {
+                None
+            } else {
+                let _ = std::fs::create_dir_all(&d);
+                Some(d)
+            }
+        });
         let mut st = self.state.lock().unwrap();
-        let auto = st.config.auto_start || download_now;
+        let auto = (st.config.auto_start || download_now) && !force_queue;
         let id = st.next_id;
         st.next_id += 1;
         let job = Job {
@@ -448,6 +504,7 @@ impl Engine {
             url: url.to_string(),
             filename: name,
             final_path: None,
+            save_dir,
             total: None,
             chunk_size: 0,
             chunks_total: 0,
@@ -461,12 +518,16 @@ impl Engine {
             speed: 0,
             active_conns: 0,
         };
-        if download_now {
+        if download_now && !force_queue {
             st.jobs.insert(0, job);
             st.set_notice("Downloading the link from Chrome now.");
         } else {
             st.jobs.push(job);
-            st.set_notice("Added the link from Chrome to the queue.");
+            if force_queue {
+                st.set_notice("Added the link from Chrome to the queue. Press Start to begin.");
+            } else {
+                st.set_notice("Added the link from Chrome to the queue.");
+            }
         }
         drop(st);
         self.mark_dirty();
@@ -713,8 +774,16 @@ impl Engine {
             }
         }
 
-        // Wake timer fired.
-        if self.wake_flag.swap(false, Ordering::SeqCst) {
+        // Wake timer fired, or the PC woke late and the armed time already passed. The second
+        // case is a safety net for when Windows did not wake the machine on the timer itself:
+        // as soon as the machine is running again the scheduled downloads still start.
+        let now_local = Local::now();
+        let missed = {
+            let st = self.state.lock().unwrap();
+            st.session.is_none()
+                && st.armed_for.map(|w| now_local >= w).unwrap_or(false)
+        };
+        if self.wake_flag.swap(false, Ordering::SeqCst) || missed {
             self.wake.lock().unwrap().take();
             let (action, end_at, daily, next_when, next_end, was_armed) = {
                 let st = self.state.lock().unwrap();
@@ -1278,7 +1347,8 @@ async fn run_job(engine: Arc<Engine>, id: u64, cancel: CancellationToken, shared
     // ---- Prepare job parameters ----
     let prep = {
         let mut st = engine.state.lock().unwrap();
-        let dir = st.config.download_dir.clone();
+        let job_dir = st.jobs.iter().find(|j| j.id == id).and_then(|j| j.save_dir.clone());
+        let dir = job_dir.unwrap_or_else(|| st.config.download_dir.clone());
         let conns = st.config.connections_per_network.clamp(1, 12);
         // Reserve a path that no other job (including one starting at the same moment) uses.
         let reserved: HashSet<PathBuf> = st
@@ -1575,6 +1645,7 @@ mod tests {
             url: format!("https://example.com/{}.bin", id),
             filename: format!("{}.bin", id),
             final_path: None,
+            save_dir: None,
             total: None,
             chunk_size: 0,
             chunks_total: 0,

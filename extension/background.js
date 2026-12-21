@@ -9,17 +9,28 @@ let cachedPort = null;
 // intercepted again by the downloads.onCreated listener.
 const selfDownloads = new Set();
 
+// URLs we already handled. Chrome can re-create an unfinished download when it restarts,
+// which used to reopen a prompt for every old link. Remembering them for a while stops that.
+const HANDLED_KEY = "handledUrls";
+const HANDLED_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const HANDLED_MAX = 300;
+// Chrome re-creates unfinished downloads right after it starts. Only during this short
+// window after startup do we quietly drop links we already handled; later on, downloading
+// the same link again by hand should open the prompt as usual.
+const STARTUP_GRACE_MS = 30 * 1000;
+let startupGraceUntil = 0;
+
 async function ping(port) {
   try {
     const r = await fetch(`http://127.0.0.1:${port}/api/ping`, {
       headers: CLIENT_HEADER,
       cache: "no-store",
     });
-    if (!r.ok) return false;
+    if (!r.ok) return null;
     const j = await r.json();
-    return !!(j && j.app === "TaKaDL");
+    return j && j.app === "TaKaDL" ? j : null;
   } catch (e) {
-    return false;
+    return null;
   }
 }
 
@@ -58,6 +69,21 @@ async function sendToApp(payload) {
   }
 }
 
+async function pickFolder() {
+  const port = await findPort();
+  if (!port) return { ok: false, error: "not-running" };
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/api/pick-folder`, {
+      method: "POST",
+      headers: CLIENT_HEADER,
+    });
+    return await r.json();
+  } catch (e) {
+    cachedPort = null;
+    return { ok: false, error: String(e) };
+  }
+}
+
 async function showApp() {
   const port = await findPort();
   if (!port) return { ok: false, error: "not-running" };
@@ -73,6 +99,40 @@ async function showApp() {
   }
 }
 
+// ---- Handled-URL memory (prevents replay after a Chrome restart) ----
+async function loadHandled() {
+  const stored = await chrome.storage.local.get(HANDLED_KEY);
+  const map = stored && stored[HANDLED_KEY];
+  return map && typeof map === "object" ? map : {};
+}
+
+async function rememberHandled(url) {
+  const map = await loadHandled();
+  const now = Date.now();
+  map[url] = now;
+  // Drop old entries and cap the size so storage never grows without limit.
+  const entries = Object.entries(map)
+    .filter(([, t]) => now - t < HANDLED_TTL_MS)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, HANDLED_MAX);
+  const fresh = {};
+  for (const [u, t] of entries) fresh[u] = t;
+  await chrome.storage.local.set({ [HANDLED_KEY]: fresh });
+}
+
+async function wasHandledRecently(url) {
+  const map = await loadHandled();
+  const t = map[url];
+  return typeof t === "number" && Date.now() - t < HANDLED_TTL_MS;
+}
+
+async function forgetHandled(url) {
+  const map = await loadHandled();
+  if (!(url in map)) return;
+  delete map[url];
+  await chrome.storage.local.set({ [HANDLED_KEY]: map });
+}
+
 function promptUrl(url, filename) {
   const base = chrome.runtime.getURL("prompt.html");
   const q = `url=${encodeURIComponent(url || "")}&filename=${encodeURIComponent(filename || "")}`;
@@ -80,12 +140,24 @@ function promptUrl(url, filename) {
 }
 
 function openPrompt(url, filename) {
-  chrome.windows.create({
-    url: promptUrl(url, filename),
-    type: "popup",
-    width: 440,
-    height: 340,
-    focused: true,
+  const w = 540;
+  const h = 430;
+  chrome.windows.getLastFocused({}, (win) => {
+    let left = 120;
+    let top = 100;
+    if (win && typeof win.left === "number" && typeof win.width === "number") {
+      left = Math.max(0, Math.round(win.left + (win.width - w) / 2));
+      top = Math.max(0, Math.round(win.top + (win.height - h) / 2));
+    }
+    chrome.windows.create({
+      url: promptUrl(url, filename),
+      type: "popup",
+      width: w,
+      height: h,
+      left,
+      top,
+      focused: true,
+    });
   });
 }
 
@@ -105,14 +177,30 @@ async function interceptionEnabled() {
 
 chrome.downloads.onCreated.addListener(async (item) => {
   if (!item || !item.url || !/^https?:/i.test(item.url)) return;
-  if (selfDownloads.has(item.url)) {
-    selfDownloads.delete(item.url);
+  const url = item.url;
+  if (selfDownloads.has(url)) {
+    selfDownloads.delete(url);
     return;
   }
   if (!(await interceptionEnabled())) return;
   // Only take over when TaKaDL is actually running; otherwise let Chrome download normally.
   const port = await findPort();
   if (!port) return;
+
+  // A download Chrome re-creates after a restart for a link we already handled: remove it
+  // quietly instead of opening the prompt again. Outside the startup window a new download
+  // of the same link is a real user action and gets the prompt normally.
+  if (Date.now() < startupGraceUntil && (await wasHandledRecently(url))) {
+    try {
+      await chrome.downloads.cancel(item.id);
+    } catch (e) {}
+    try {
+      await chrome.downloads.erase({ id: item.id });
+    } catch (e) {}
+    return;
+  }
+
+  await rememberHandled(url);
   try {
     await chrome.downloads.cancel(item.id);
   } catch (e) {
@@ -123,7 +211,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
   } catch (e) {
     // Nothing to erase.
   }
-  openPrompt(item.url, item.filename || "");
+  openPrompt(url, item.filename || "");
 });
 
 function buildMenus() {
@@ -147,7 +235,10 @@ function buildMenus() {
 }
 
 chrome.runtime.onInstalled.addListener(buildMenus);
-chrome.runtime.onStartup.addListener(buildMenus);
+chrome.runtime.onStartup.addListener(() => {
+  startupGraceUntil = Date.now() + STARTUP_GRACE_MS;
+  buildMenus();
+});
 
 chrome.contextMenus.onClicked.addListener((info) => {
   const url = info.linkUrl || info.srcUrl || info.pageUrl;
@@ -164,9 +255,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       showApp().then(sendResponse);
       return true;
     case "status":
-      findPort().then((port) => sendResponse({ ok: !!port, port: port }));
+      pingAny().then(sendResponse);
+      return true;
+    case "pick-folder":
+      pickFolder().then(sendResponse);
       return true;
     case "chrome-download":
+      // The user chose Chrome for this link, so a restored copy must not be dropped at startup.
+      forgetHandled(msg.url || "");
       downloadInChrome(msg.url);
       sendResponse({ ok: true });
       return false;
@@ -178,3 +274,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       return false;
   }
 });
+
+async function pingAny() {
+  const port = await findPort();
+  if (!port) return { ok: false };
+  const info = await ping(port);
+  return { ok: !!info, port: port, download_dir: info ? info.download_dir : "" };
+}

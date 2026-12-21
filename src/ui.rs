@@ -107,6 +107,7 @@ enum UiAction {
     OpenChromeExtensions,
     ShowExtensionIntro,
     DismissExtensionIntro,
+    ShowDetails(u64),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -129,6 +130,9 @@ pub struct UiApp {
     folder_input: String,
     last_sent_config: Config,
     icon_tex: egui::TextureHandle,
+    tray_rx: Option<std::sync::mpsc::Receiver<sys::TrayCommand>>,
+    /// Job whose details window is open, if any.
+    details_job: Option<u64>,
 }
 
 impl UiApp {
@@ -170,6 +174,10 @@ impl UiApp {
             ),
             egui::TextureOptions::LINEAR,
         );
+        let tray_rx = {
+            let wake_ctx = cc.egui_ctx.clone();
+            sys::start_tray(move || wake_ctx.request_repaint()).ok()
+        };
         UiApp {
             engine,
             input: String::new(),
@@ -182,6 +190,8 @@ impl UiApp {
             config,
             folder_input,
             icon_tex,
+            tray_rx,
+            details_job: None,
         }
     }
 
@@ -285,6 +295,9 @@ impl UiApp {
             UiAction::DismissExtensionIntro => {
                 self.config.extension_prompt_seen = true;
                 ctx.request_repaint();
+            }
+            UiAction::ShowDetails(id) => {
+                self.details_job = Some(id);
             }
         }
     }
@@ -420,6 +433,42 @@ fn format_duration(secs: u64) -> String {
     }
 }
 
+fn time_picker(ui: &mut egui::Ui, label: &str, value: &mut String) {
+    let (mut h, mut m) = hhmm_parts(value);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0).color(fg_dim()));
+        let ch = egui::ComboBox::from_id_salt(format!("{}_hour", label))
+            .selected_text(format!("{:02}", h))
+            .width(54.0)
+            .show_ui(ui, |ui| {
+                for hh in 0..24u32 {
+                    ui.selectable_value(&mut h, hh, format!("{:02}  ({})", hh, part_of_day(hh)));
+                }
+            })
+            .response
+            .changed();
+        ui.label(RichText::new(":").size(13.0).color(fg_dim()));
+        let cm = egui::ComboBox::from_id_salt(format!("{}_minute", label))
+            .selected_text(format!("{:02}", m))
+            .width(54.0)
+            .show_ui(ui, |ui| {
+                for mm in 0..60u32 {
+                    ui.selectable_value(&mut m, mm, format!("{:02}", mm));
+                }
+            })
+            .response
+            .changed();
+        if ch || cm {
+            *value = hhmm_string(h, m);
+        }
+        ui.label(
+            RichText::new(format!("{:02}:{:02}  ({})", h, m, part_of_day(h)))
+                .size(11.0)
+                .color(fg_muted()),
+        );
+    });
+}
+
 fn status_color(s: &Status) -> Color32 {
     match s {
         Status::Queued => fg_dim(),
@@ -482,16 +531,39 @@ impl eframe::App for UiApp {
             || snap.armed_for.is_some()
             || snap.session.is_some();
 
-        // Closing the window while busy minimizes it instead of killing active downloads
-        // or an armed wake timer. "Exit TaKaDL" at the bottom of Settings really quits.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && busy {
+        // Tray icon commands: reopen the window or quit for real.
+        let mut tray_cmds: Vec<sys::TrayCommand> = Vec::new();
+        if let Some(rx) = &self.tray_rx {
+            while let Ok(cmd) = rx.try_recv() {
+                tray_cmds.push(cmd);
+            }
+        }
+        for cmd in tray_cmds {
+            match cmd {
+                sys::TrayCommand::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                sys::TrayCommand::Exit => {
+                    self.allow_close = true;
+                    self.engine.save_now();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        // Closing the window hides TaKaDL in the tray so downloads and the wake timer keep
+        // running. "Exit TaKaDL" in Settings (or the tray menu) really quits.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            self.engine
-                .state
-                .lock()
-                .unwrap()
-                .set_notice("TaKaDL keeps running in the taskbar while downloads or the wake timer are active. Open Settings and press Exit TaKaDL to quit.");
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            let msg = if busy {
+                "TaKaDL is hidden in the tray and keeps downloading. Click the tray icon to reopen, or use Exit TaKaDL in Settings to quit."
+            } else {
+                "TaKaDL is hidden in the tray. Click the tray icon to reopen, or use Exit TaKaDL in Settings to quit."
+            };
+            self.engine.state.lock().unwrap().set_notice(msg);
         }
 
         let mut actions: Vec<UiAction> = Vec::new();
@@ -773,20 +845,13 @@ impl eframe::App for UiApp {
                                         .font(FontId::new(12.5, FontFamily::Monospace)),
                                 );
                             });
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Start time").size(12.0).color(fg_dim()));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.config.sched_start)
-                                        .desired_width(52.0)
-                                        .font(FontId::new(12.5, FontFamily::Monospace)),
-                                );
-                                ui.label(RichText::new("End time").size(12.0).color(fg_dim()));
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.config.sched_end)
-                                        .desired_width(52.0)
-                                        .font(FontId::new(12.5, FontFamily::Monospace)),
-                                );
-                            });
+                            time_picker(ui, "Start", &mut self.config.sched_start);
+                            time_picker(ui, "End", &mut self.config.sched_end);
+                            ui.label(
+                                RichText::new("24-hour time: 00:00 is midnight, 03:00 is 3 AM, 12:00 is noon, 15:00 is 3 PM, 17:00 is 5 PM.")
+                                    .size(11.0)
+                                    .color(fg_muted()),
+                            );
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("After finishing").size(12.0).color(fg_dim()));
                                 egui::ComboBox::from_id_salt("power_action")
@@ -1008,6 +1073,37 @@ impl eframe::App for UiApp {
                     });
             });
 
+        if let Some(id) = self.details_job {
+            if let Some(job) = snap.jobs.iter().find(|j| j.id == id) {
+                let mut open = true;
+                egui::Window::new("File details")
+                    .collapsible(false)
+                    .resizable(false)
+                    .default_width(430.0)
+                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                    .open(&mut open)
+                    .show(ctx, |ui| {
+                        details_body(ui, job);
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if btn(ui, "Close", BtnKind::Secondary, true).clicked() {
+                                self.details_job = None;
+                            }
+                            if let Some(p) = &job.final_path {
+                                if job.status == Status::Completed && btn(ui, "Open", BtnKind::Primary, true).clicked() {
+                                    actions.push(UiAction::Open(p.clone(), true));
+                                }
+                            }
+                        });
+                    });
+                if !open {
+                    self.details_job = None;
+                }
+            } else {
+                self.details_job = None;
+            }
+        }
+
         if self.config != self.last_sent_config {
             self.last_sent_config = self.config.clone();
             actions.push(UiAction::SetConfig(self.config.clone()));
@@ -1016,6 +1112,61 @@ impl eframe::App for UiApp {
             self.apply(a, ctx);
         }
         ctx.request_repaint_after(Duration::from_millis(if busy { 200 } else { 1000 }));
+    }
+}
+
+fn fmt_local(ts: i64) -> String {
+    match Local.timestamp_opt(ts, 0).single() {
+        Some(dt) => dt.format("%Y-%m-%d %H:%M").to_string(),
+        None => "-".to_string(),
+    }
+}
+
+fn details_body(ui: &mut egui::Ui, job: &Job) {
+    let file_type = PathBuf::from(&job.filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_uppercase())
+        .unwrap_or_else(|| "-".to_string());
+    let size = job.total.map(format_bytes).unwrap_or_else(|| "Unknown".to_string());
+    let finished = job.completed_at.map(fmt_local).unwrap_or_else(|| "-".to_string());
+    let folder = job
+        .save_dir
+        .clone()
+        .or_else(|| job.final_path.as_ref().and_then(|p| p.parent().map(|x| x.to_path_buf())))
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|| "(main download folder)".to_string());
+    let full_path = job
+        .final_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "Not saved yet".to_string());
+
+    egui::Grid::new("job_details_grid")
+        .num_columns(2)
+        .spacing([14.0, 6.0])
+        .show(ui, |ui| {
+            let rows: [(&str, String); 10] = [
+                ("Name", job.filename.clone()),
+                ("Type", file_type),
+                ("Size", size),
+                ("Status", job.status.label().to_string()),
+                ("Added to queue", fmt_local(job.added_at)),
+                ("Finished", finished),
+                ("Downloaded", format_bytes(job.downloaded)),
+                ("Folder", folder),
+                ("Full path", full_path),
+                ("Link", job.url.clone()),
+            ];
+            for (k, v) in rows {
+                ui.label(RichText::new(k).size(11.5).color(fg_muted()));
+                ui.add(egui::Label::new(RichText::new(v).size(12.0).color(fg())).wrap());
+                ui.end_row();
+            }
+        });
+    if let Status::Error(e) = &job.status {
+        ui.add_space(6.0);
+        ui.label(RichText::new(e).size(11.5).color(red()));
     }
 }
 
@@ -1047,7 +1198,19 @@ fn draw_job(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<UiAction>) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 dot(ui, sc);
-                ui.add(egui::Label::new(RichText::new(&job.filename).size(14.5).strong().color(fg())).truncate());
+                let name_w = (ui.available_width() - 340.0).max(70.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(name_w, 20.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_max_width(name_w);
+                        ui.add(
+                            egui::Label::new(RichText::new(&job.filename).size(14.5).strong().color(fg()))
+                                .truncate(),
+                        )
+                        .on_hover_text(&job.filename);
+                    },
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if btn(ui, "Remove", BtnKind::Danger, true).clicked() {
                         actions.push(UiAction::Remove(job.id));
@@ -1088,6 +1251,12 @@ fn draw_job(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<UiAction>) {
                                 actions.push(UiAction::Resume(job.id));
                             }
                         }
+                    }
+                    if btn(ui, "Details", BtnKind::Ghost, true)
+                        .on_hover_text("Show size, dates, type and full file name.")
+                        .clicked()
+                    {
+                        actions.push(UiAction::ShowDetails(job.id));
                     }
                 });
             });

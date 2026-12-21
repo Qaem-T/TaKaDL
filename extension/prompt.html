@@ -5,7 +5,7 @@
     <title>Add link to TaKaDL</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
-  <body class="popup">
+  <body class="prompt">
     <div class="wrap">
       <h1>Add link to TaKaDL</h1>
       <p class="sub" id="subtitle">Chrome started a download. Choose what TaKaDL should do with it.</p>
@@ -15,6 +15,12 @@
 
       <label for="filename">File name</label>
       <input id="filename" type="text" spellcheck="false" autocomplete="off" />
+
+      <label for="folder">Save to</label>
+      <div class="folder-row">
+        <input id="folder" type="text" spellcheck="false" autocomplete="off" placeholder="Default download folder" />
+        <button id="browse" type="button">Browse...</button>
+      </div>
 
       <div class="row">
         <button id="add" class="primary">Add to queue</button>

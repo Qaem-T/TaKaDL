@@ -74,6 +74,10 @@ pub struct Job {
     pub filename: String,
     #[serde(default)]
     pub final_path: Option<PathBuf>,
+    /// Folder chosen for this one job in the Chrome extension window (falls back to the global
+    /// download folder when unset).
+    #[serde(default)]
+    pub save_dir: Option<PathBuf>,
     #[serde(default)]
     pub total: Option<u64>,
     #[serde(default)]
@@ -497,6 +501,29 @@ pub fn now_ts() -> i64 {
     chrono::Local::now().timestamp()
 }
 
+/// Splits a stored "HH:MM" value into (hour, minute), clamping anything invalid.
+pub fn hhmm_parts(value: &str) -> (u32, u32) {
+    let mut it = value.trim().split(':');
+    let h = it.next().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0).min(23);
+    let m = it.next().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0).min(59);
+    (h, m)
+}
+
+/// Joins an hour and minute into the stored "HH:MM" (24-hour) form.
+pub fn hhmm_string(hour: u32, minute: u32) -> String {
+    format!("{:02}:{:02}", hour.min(23), minute.min(59))
+}
+
+/// Plain-language part of the day, so the 24-hour select boxes are easy to read.
+pub fn part_of_day(hour: u32) -> &'static str {
+    match hour {
+        0..=4 => "night",
+        5..=11 => "morning",
+        12..=16 => "afternoon",
+        _ => "evening",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,5 +639,15 @@ mod tests {
     fn temp_path_appends_suffix() {
         let final_path = PathBuf::from(r"C:\Downloads\archive.tar.gz");
         assert_eq!(temp_path_for(&final_path), PathBuf::from(r"C:\Downloads\archive.tar.gz.takadl"));
+    }
+
+    #[test]
+    fn hhmm_helpers_use_24_hour_time() {
+        assert_eq!(hhmm_parts("03:07"), (3, 7));
+        assert_eq!(hhmm_parts("17:30"), (17, 30));
+        assert_eq!(hhmm_parts("00:00"), (0, 0));
+        assert_eq!(hhmm_parts("bogus"), (0, 0));
+        assert_eq!(hhmm_string(3, 0), "03:00");
+        assert_eq!(hhmm_string(15, 5), "15:05");
     }
 }

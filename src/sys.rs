@@ -215,12 +215,22 @@ fn isize_to_handle(v: isize) -> HANDLE {
     v as *mut c_void
 }
 
+/// Enables "allow wake timers" on the active power plan so a scheduled Time window can wake
+/// the PC from sleep. Best effort: failing here never blocks the schedule.
+pub fn enable_wake_timers() {
+    let _ = run_hidden("powercfg", &["/SETACVALUEINDEX", "SCHEME_CURRENT", "SUB_SLEEP", "RTCWAKE", "1"]);
+    let _ = run_hidden("powercfg", &["/SETDCVALUEINDEX", "SCHEME_CURRENT", "SUB_SLEEP", "RTCWAKE", "1"]);
+    let _ = run_hidden("powercfg", &["/SETACTIVE", "SCHEME_CURRENT"]);
+}
+
 impl WakeTimer {
     /// Arms a timer that wakes the PC from sleep at `when` and calls `on_fire` on a
     /// dedicated thread. Requires the SE_SHUTDOWN_NAME privilege (admin).
     pub fn arm<F: FnOnce() + Send + 'static>(when: DateTime<Local>, on_fire: F) -> Result<WakeTimer, String> {
         enable_privilege("SeShutdownPrivilege")
             .map_err(|_| "Administrator rights are required to wake the PC from sleep. Use \"Restart as administrator\" and arm the timer again.".to_string())?;
+        // Make sure the active power plan actually allows timers to wake the PC.
+        enable_wake_timers();
         unsafe {
             let handle = CreateWaitableTimerExW(
                 std::ptr::null(),
@@ -560,4 +570,196 @@ pub fn minimize_window_now() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// System tray icon (Shell_NotifyIcon). TaKaDL can keep running with its window
+// hidden: only the tray icon stays visible until the user reopens or exits it.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+pub enum TrayCommand {
+    Show,
+    Exit,
+}
+
+static TRAY_TX: std::sync::Mutex<Option<std::sync::mpsc::Sender<TrayCommand>>> =
+    std::sync::Mutex::new(None);
+static TRAY_WAKE: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
+
+const TRAY_ICON_ID: u32 = 1;
+const MENU_SHOW: usize = 1;
+const MENU_EXIT: usize = 2;
+
+fn to_wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn tray_send(cmd: TrayCommand) {
+    if let Ok(g) = TRAY_TX.lock() {
+        if let Some(tx) = g.as_ref() {
+            let _ = tx.send(cmd);
+        }
+    }
+    // Wake the UI thread so it reacts to the tray click right away.
+    if let Ok(w) = TRAY_WAKE.lock() {
+        if let Some(f) = w.as_ref() {
+            f();
+        }
+    }
+}
+
+unsafe fn tray_show_menu(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    let show = to_wide_z("Show TaKaDL");
+    let exit = to_wide_z("Exit TaKaDL");
+    AppendMenuW(menu, MF_STRING, MENU_SHOW, show.as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_EXIT, exit.as_ptr());
+    let mut pos = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pos);
+    SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD,
+        pos.x,
+        pos.y,
+        0,
+        hwnd,
+        std::ptr::null(),
+    );
+    DestroyMenu(menu);
+    match cmd as usize {
+        MENU_SHOW => tray_send(TrayCommand::Show),
+        MENU_EXIT => tray_send(TrayCommand::Exit),
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn tray_wndproc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    const TRAY_WM: u32 = WM_APP + 1;
+    match msg {
+        TRAY_WM => {
+            let _ = wparam;
+            // The mouse message is in the low word of lParam (newer shells also put the icon id
+            // in the high word), so mask it before comparing.
+            match (lparam as u32) & 0xFFFF {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => tray_send(TrayCommand::Show),
+                // Windows sends WM_CONTEXTMENU (after WM_RBUTTONUP) for a right-click.
+                WM_CONTEXTMENU => tray_show_menu(hwnd),
+                _ => {}
+            }
+            0
+        }
+        WM_COMMAND => {
+            match (wparam & 0xFFFF) as usize {
+                MENU_SHOW => tray_send(TrayCommand::Show),
+                MENU_EXIT => tray_send(TrayCommand::Exit),
+                _ => {}
+            }
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn tray_thread() {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    let hinst = GetModuleHandleW(std::ptr::null());
+    let class_name = to_wide_z("TaKaDLTrayWindow");
+    let wc = WNDCLASSW {
+        style: 0,
+        lpfnWndProc: Some(tray_wndproc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: std::ptr::null_mut(),
+        hCursor: std::ptr::null_mut(),
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: class_name.as_ptr(),
+    };
+    RegisterClassW(&wc);
+    let hwnd: HWND = CreateWindowExW(
+        0,
+        class_name.as_ptr(),
+        class_name.as_ptr(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        hinst,
+        std::ptr::null_mut(),
+    );
+    if hwnd.is_null() {
+        return;
+    }
+    let mut icon = LoadImageW(
+        hinst,
+        1 as *const u16,
+        IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON),
+        GetSystemMetrics(SM_CYSMICON),
+        LR_SHARED,
+    );
+    if icon.is_null() {
+        icon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+    }
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_ICON_ID;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_APP + 1;
+    nid.hIcon = icon;
+    let tip = to_wide_z("TaKaDL");
+    for (slot, ch) in nid.szTip.iter_mut().zip(tip.iter()) {
+        *slot = *ch;
+    }
+    Shell_NotifyIconW(NIM_ADD, &nid);
+
+    let mut msg: MSG = std::mem::zeroed();
+    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    DestroyWindow(hwnd);
+}
+
+/// Creates the tray icon on a background thread and returns the receiver the UI polls for
+/// "show" and "exit" commands. The icon uses the app icon embedded in the exe. `wake` is called
+/// whenever a command arrives so the UI can repaint even while its window is hidden.
+pub fn start_tray(wake: impl Fn() + Send + 'static) -> Result<std::sync::mpsc::Receiver<TrayCommand>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    *TRAY_TX.lock().unwrap() = Some(tx);
+    *TRAY_WAKE.lock().unwrap() = Some(Box::new(wake));
+    std::thread::Builder::new()
+        .name("takadl-tray".into())
+        .spawn(|| unsafe { tray_thread() })
+        .map_err(|e| format!("Could not start the tray icon: {}", e))?;
+    Ok(rx)
 }

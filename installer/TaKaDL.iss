@@ -3,7 +3,7 @@
 ; then run ISCC.exe on this file. Output: ..\dist\TaKaDL-Setup-<version>.exe
 
 #define MyAppName "TaKaDL"
-#define MyAppVersion "0.2.0"
+#define MyAppVersion "0.3.0"
 #define MyAppPublisher "Qaem-T"
 #define MyAppURL "https://github.com/Qaem-T/TaKaDL"
 #define MyAppExeName "TaKaDL.exe"

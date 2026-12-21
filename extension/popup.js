@@ -39,7 +39,9 @@ function send(startNow) {
   addBtn.disabled = true;
   nowBtn.disabled = true;
   setStatus("Sending to TaKaDL...");
-  chrome.runtime.sendMessage({ type: "add", payload: { text: text, start_now: startNow } }, (res) => {
+  chrome.runtime.sendMessage(
+    { type: "add", payload: { text: text, start_now: startNow, queue: !startNow } },
+    (res) => {
     addBtn.disabled = false;
     nowBtn.disabled = false;
     if (res && res.ok) {
