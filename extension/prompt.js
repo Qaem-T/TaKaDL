@@ -6,6 +6,7 @@ const nameField = document.getElementById("filename");
 const folderField = document.getElementById("folder");
 const statusEl = document.getElementById("status");
 const addBtn = document.getElementById("add");
+const timeBtn = document.getElementById("time");
 const nowBtn = document.getElementById("now");
 const keepBtn = document.getElementById("keep");
 const browseBtn = document.getElementById("browse");
@@ -20,6 +21,7 @@ function setStatus(text, kind) {
 
 function busy(on) {
   addBtn.disabled = on;
+  timeBtn.disabled = on;
   nowBtn.disabled = on;
   browseBtn.disabled = on;
 }
@@ -49,12 +51,16 @@ browseBtn.addEventListener("click", () => {
   });
 });
 
-async function add(startNow) {
+// mode: "queue" (stay paused), "now" (download right away) or "time" (wait for the armed
+// Time window in TaKaDL).
+async function add(mode) {
   const url = urlField.value.trim();
   if (!/^https?:/i.test(url)) {
     setStatus("Enter a valid http(s) link.", "err");
     return;
   }
+  const startNow = mode === "now";
+  const timeQueue = mode === "time";
   busy(true);
   setStatus("Sending to TaKaDL...");
   chrome.runtime.sendMessage(
@@ -67,12 +73,20 @@ async function add(startNow) {
         start_now: startNow,
         // "Add to queue" must not start the download, even if TaKaDL auto-starts new links.
         queue: !startNow,
+        time_queue: timeQueue,
       },
     },
     (res) => {
       busy(false);
       if (res && res.ok) {
-        setStatus(startNow ? "Downloading in TaKaDL." : "Added to the queue in TaKaDL.", "ok");
+        setStatus(
+          timeQueue
+            ? "Added to the Time queue in TaKaDL."
+            : startNow
+              ? "Downloading in TaKaDL."
+              : "Added to the queue in TaKaDL.",
+          "ok"
+        );
         setTimeout(() => window.close(), 900);
       } else if (res && res.error === "not-running") {
         setStatus("TaKaDL is not running. Open it, then try again.", "err");
@@ -83,8 +97,9 @@ async function add(startNow) {
   );
 }
 
-addBtn.addEventListener("click", () => add(false));
-nowBtn.addEventListener("click", () => add(true));
+addBtn.addEventListener("click", () => add("queue"));
+timeBtn.addEventListener("click", () => add("time"));
+nowBtn.addEventListener("click", () => add("now"));
 
 keepBtn.addEventListener("click", () => {
   const url = urlField.value.trim();

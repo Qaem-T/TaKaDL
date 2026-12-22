@@ -108,6 +108,16 @@ enum UiAction {
     ShowExtensionIntro,
     DismissExtensionIntro,
     ShowDetails(u64),
+    /// Adds the link shown in the "Add link" window and closes it.
+    AddPending {
+        url: String,
+        name: String,
+        folder: String,
+        start_now: bool,
+        time_queue: bool,
+    },
+    /// Closes the "Add link" window and drops the link.
+    CancelPending,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -117,6 +127,30 @@ enum BtnKind {
     Ghost,
     Danger,
 }
+
+/// The "Add link" window TaKaDL shows for links handed over by the Chrome extension, so the
+/// user decides inside the app instead of in a page inside Chrome.
+struct AddDialog {
+    url: String,
+    name: String,
+    folder: String,
+    error: Option<String>,
+}
+
+/// Explanations shown in the small help box when a "?" in Settings is clicked.
+const HELP_GENERAL: &str = "GENERAL — everyday behavior of TaKaDL.";
+const HELP_FOLDER: &str = "Download folder — new downloads are saved here. Files you already added keep their old folder.";
+const HELP_ACTIVE: &str = "Active downloads at once — how many files download at the same time. Higher is faster overall but uses more of your networks.";
+const HELP_CONN: &str = "Connections per network — how many connections each enabled adapter gets. One file's parts are shared across all adapters, so faster links take more connections.";
+const HELP_AUTO_DL: &str = "Start new links automatically — links you add start downloading right away. Turn it off to add them paused and start them yourself.";
+const HELP_WIN: &str = "Start with Windows — TaKaDL starts by itself when you sign in to Windows, hidden in the tray.";
+const HELP_NETS: &str = "NETWORKS — each adapter downloads parts of the same file at the same time. Turn off any adapter you do not want TaKaDL to use.";
+const HELP_EXT: &str = "CHROME EXTENSION — the extension sends download links from Chrome to TaKaDL. Load it unpacked from the extension folder in chrome://extensions.";
+const HELP_TIME: &str = "TIME — only files you add to the Time queue download inside this window. Start arms the window, Stop ends it early. After finishing lets the PC sleep or shut down when the window ends.";
+const HELP_DATE: &str = "Date — pick the day the window runs, or choose Every day to repeat it daily.";
+const HELP_START: &str = "Start — when the window opens. The clock is 12-hour with AM/PM, e.g. 2:00 PM.";
+const HELP_END: &str = "End — when the window closes. If it comes before Start, the window runs until that time the next day.";
+const HELP_POWER: &str = "After finishing — what the PC does when the window ends: nothing, sleep, shut down or hibernate.";
 
 pub struct UiApp {
     engine: Arc<Engine>,
@@ -133,6 +167,10 @@ pub struct UiApp {
     tray_rx: Option<std::sync::mpsc::Receiver<sys::TrayCommand>>,
     /// Job whose details window is open, if any.
     details_job: Option<u64>,
+    /// Explanation text of the open Settings help box, if any.
+    help_open: Option<&'static str>,
+    /// The "Add link" window opened for a link handed over by the Chrome extension.
+    add_dialog: Option<AddDialog>,
 }
 
 impl UiApp {
@@ -176,7 +214,14 @@ impl UiApp {
         );
         let tray_rx = {
             let wake_ctx = cc.egui_ctx.clone();
-            sys::start_tray(move || wake_ctx.request_repaint()).ok()
+            sys::start_tray(engine.clone(), move || {
+                // Never poke the event loop while the window is hidden: the repaint could not
+                // be delivered and would leave it polling at full speed.
+                if sys::main_window_visible() {
+                    wake_ctx.request_repaint();
+                }
+            })
+            .ok()
         };
         UiApp {
             engine,
@@ -192,14 +237,16 @@ impl UiApp {
             icon_tex,
             tray_rx,
             details_job: None,
+            help_open: None,
+            add_dialog: None,
         }
     }
 
     fn parse_schedule(&self) -> Result<(DateTime<Local>, DateTime<Local>, bool), String> {
         let start_t = NaiveTime::parse_from_str(self.config.sched_start.trim(), "%H:%M")
-            .map_err(|_| "Start time must be HH:MM (24-hour), e.g. 02:00.".to_string())?;
+            .map_err(|_| "Start time could not be read. Pick it again from the list.".to_string())?;
         let end_t = NaiveTime::parse_from_str(self.config.sched_end.trim(), "%H:%M")
-            .map_err(|_| "End time must be HH:MM (24-hour), e.g. 06:00.".to_string())?;
+            .map_err(|_| "End time could not be read. Pick it again from the list.".to_string())?;
         let now = Local::now();
         let start_naive = if self.config.sched_daily {
             let today = now.date_naive();
@@ -299,6 +346,159 @@ impl UiApp {
             UiAction::ShowDetails(id) => {
                 self.details_job = Some(id);
             }
+            UiAction::AddPending {
+                url,
+                name,
+                folder,
+                start_now,
+                time_queue,
+            } => {
+                let name = name.trim().to_string();
+                let folder = folder.trim().to_string();
+                let dir = if folder.is_empty() { None } else { Some(PathBuf::from(&folder)) };
+                match self.engine.add_link_named(
+                    &url,
+                    if name.is_empty() { None } else { Some(name.as_str()) },
+                    start_now,
+                    false,
+                    dir,
+                ) {
+                    Some(id) => {
+                        if time_queue {
+                            self.engine.add_to_time_queue(id);
+                        } else {
+                            let mut st = self.engine.state.lock().unwrap();
+                            st.set_notice(if start_now {
+                                "Downloading the link from Chrome now."
+                            } else {
+                                "Link from Chrome added to the queue."
+                            });
+                        }
+                        self.take_pending_add();
+                        self.add_dialog = None;
+                    }
+                    None => {
+                        if let Some(d) = self.add_dialog.as_mut() {
+                            d.error = Some("That is not a valid http(s) link.".to_string());
+                        }
+                    }
+                }
+            }
+            UiAction::CancelPending => {
+                self.take_pending_add();
+                self.add_dialog = None;
+            }
+        }
+    }
+
+    /// Drops the request the "Add link" window was showing, so the next link in line can open.
+    fn take_pending_add(&self) {
+        let mut st = self.engine.state.lock().unwrap();
+        if !st.pending_adds.is_empty() {
+            st.pending_adds.remove(0);
+        }
+    }
+
+    /// Small "Add link" window for a link handed over by the Chrome extension. It matches the
+    /// app's own add card, so no page has to open inside Chrome.
+    fn add_link_window(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
+        let default_dir = self.config.download_dir.display().to_string();
+        let start_dir = self.config.download_dir.clone();
+        let Some(d) = self.add_dialog.as_mut() else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("Add link")
+            .order(egui::Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .frame(
+                egui::Frame::NONE
+                    .fill(side_bg())
+                    .stroke(Stroke::new(1.0, border()))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(16, 14)),
+            )
+            .show(ctx, |ui| {
+                ui.set_min_width(408.0);
+                ui.label(
+                    RichText::new("TaKaDL received this link from Chrome. Choose what to do with it.")
+                        .size(12.0)
+                        .color(fg_dim()),
+                );
+                ui.add_space(10.0);
+                ui.label(RichText::new("Link").size(11.5).color(fg_dim()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut d.url)
+                        .desired_width(f32::INFINITY)
+                        .font(FontId::new(12.0, FontFamily::Proportional)),
+                );
+                ui.add_space(8.0);
+                ui.label(RichText::new("File name").size(11.5).color(fg_dim()));
+                ui.add(
+                    egui::TextEdit::singleline(&mut d.name)
+                        .hint_text("Automatic")
+                        .desired_width(f32::INFINITY)
+                        .font(FontId::new(12.0, FontFamily::Proportional)),
+                );
+                ui.add_space(8.0);
+                ui.label(RichText::new("Save to").size(11.5).color(fg_dim()));
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width() - 74.0).max(90.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut d.folder)
+                            .hint_text(default_dir.clone())
+                            .desired_width(w)
+                            .font(FontId::new(12.0, FontFamily::Proportional)),
+                    );
+                    if btn(ui, "Browse...", BtnKind::Ghost, true).clicked() {
+                        if let Some(picked) = sys::pick_folder(&start_dir) {
+                            d.folder = picked.to_string_lossy().to_string();
+                        }
+                    }
+                });
+                if let Some(err) = &d.error {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(err.clone()).size(11.5).color(Color32::from_rgb(0xe0, 0x6a, 0x5a)));
+                }
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    if btn(ui, "Add link", BtnKind::Primary, true).clicked() {
+                        actions.push(UiAction::AddPending {
+                            url: d.url.clone(),
+                            name: d.name.clone(),
+                            folder: d.folder.clone(),
+                            start_now: false,
+                            time_queue: false,
+                        });
+                    }
+                    if btn(ui, "Download now", BtnKind::Secondary, true).clicked() {
+                        actions.push(UiAction::AddPending {
+                            url: d.url.clone(),
+                            name: d.name.clone(),
+                            folder: d.folder.clone(),
+                            start_now: true,
+                            time_queue: false,
+                        });
+                    }
+                    if btn(ui, "Add to time queue", BtnKind::Secondary, true).clicked() {
+                        actions.push(UiAction::AddPending {
+                            url: d.url.clone(),
+                            name: d.name.clone(),
+                            folder: d.folder.clone(),
+                            start_now: false,
+                            time_queue: true,
+                        });
+                    }
+                    if btn(ui, "Cancel", BtnKind::Ghost, true).clicked() {
+                        actions.push(UiAction::CancelPending);
+                    }
+                });
+            });
+        if !open {
+            actions.push(UiAction::CancelPending);
         }
     }
 }
@@ -433,40 +633,53 @@ fn format_duration(secs: u64) -> String {
     }
 }
 
-fn time_picker(ui: &mut egui::Ui, label: &str, value: &mut String) {
-    let (mut h, mut m) = hhmm_parts(value);
+/// The hour / minute / AM-PM select boxes of a 12-hour time picker. The stored value stays in
+/// the 24-hour "HH:MM" form; only what the user sees is 12-hour. The label is drawn by the
+/// TIME table, so every row can put its boxes in the same column.
+fn time_controls(ui: &mut egui::Ui, id: &str, value: &mut String) {
+    let (h24, m0) = hhmm_parts(value);
+    let orig = (h24, m0);
+    // 12-hour clock: `h12` runs 0..=11 where 0 stands for 12.
+    let mut h12 = h24 % 12;
+    let mut pm = h24 >= 12;
+    let mut m = m0;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.0).color(fg_dim()));
-        let ch = egui::ComboBox::from_id_salt(format!("{}_hour", label))
-            .selected_text(format!("{:02}", h))
-            .width(54.0)
+        ui.spacing_mut().item_spacing.x = 6.0;
+        // The popup items change `h12`/`m`/`pm` directly, so the stored value is
+        // refreshed from the picked values instead of relying on the combo
+        // response flags (which do not fire for popup selections).
+        let _ = egui::ComboBox::from_id_salt(format!("{}_hour", id))
+            .selected_text(format!("{}", if h12 == 0 { 12 } else { h12 }))
+            .width(44.0)
             .show_ui(ui, |ui| {
-                for hh in 0..24u32 {
-                    ui.selectable_value(&mut h, hh, format!("{:02}  ({})", hh, part_of_day(hh)));
+                for hh in 1..=12u32 {
+                    ui.selectable_value(&mut h12, hh % 12, format!("{}", hh));
                 }
             })
-            .response
-            .changed();
+            .response;
         ui.label(RichText::new(":").size(13.0).color(fg_dim()));
-        let cm = egui::ComboBox::from_id_salt(format!("{}_minute", label))
+        let _ = egui::ComboBox::from_id_salt(format!("{}_minute", id))
             .selected_text(format!("{:02}", m))
-            .width(54.0)
+            .width(52.0)
             .show_ui(ui, |ui| {
                 for mm in 0..60u32 {
                     ui.selectable_value(&mut m, mm, format!("{:02}", mm));
                 }
             })
-            .response
-            .changed();
-        if ch || cm {
-            *value = hhmm_string(h, m);
-        }
-        ui.label(
-            RichText::new(format!("{:02}:{:02}  ({})", h, m, part_of_day(h)))
-                .size(11.0)
-                .color(fg_muted()),
-        );
+            .response;
+        let _ = egui::ComboBox::from_id_salt(format!("{}_ampm", id))
+            .selected_text(if pm { "PM" } else { "AM" })
+            .width(48.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut pm, false, "AM");
+                ui.selectable_value(&mut pm, true, "PM");
+            })
+            .response;
     });
+    let new_h = (h12 % 12) + if pm { 12 } else { 0 };
+    if new_h != orig.0 || m != orig.1 {
+        *value = hhmm_string(new_h, m);
+    }
 }
 
 fn status_color(s: &Status) -> Color32 {
@@ -508,10 +721,27 @@ fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
         });
 }
 
-fn section_title(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(8.0);
-    ui.label(RichText::new(text).size(10.5).strong().color(fg_muted()));
-    ui.add_space(1.0);
+fn section_title(ui: &mut egui::Ui, text: &str, help: &mut Option<&'static str>, help_text: &'static str) {
+    ui.add_space(16.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(text).size(10.5).strong().color(fg_muted()));
+        help_btn(ui, help, help_text);
+    });
+    ui.add_space(3.0);
+}
+
+/// Small "?" next to a Settings option; clicking it opens the help box.
+fn help_btn(ui: &mut egui::Ui, open: &mut Option<&'static str>, text: &'static str) -> egui::Response {
+    let resp = ui
+        .add(
+            egui::Label::new(RichText::new("?").size(11.0).strong().color(fg_muted()))
+                .sense(egui::Sense::click()),
+        )
+        .on_hover_text("Click for details");
+    if resp.clicked() {
+        *open = if *open == Some(text) { None } else { Some(text) };
+    }
+    resp
 }
 
 impl eframe::App for UiApp {
@@ -523,6 +753,8 @@ impl eframe::App for UiApp {
 
         let snap: State = self.engine.state.lock().unwrap().clone();
         if snap.extension_focus_requested {
+            // Also pulls the window out of the tray in case it was closed.
+            sys::show_main_window();
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.engine.state.lock().unwrap().extension_focus_requested = false;
@@ -531,7 +763,21 @@ impl eframe::App for UiApp {
             || snap.armed_for.is_some()
             || snap.session.is_some();
 
-        // Tray icon commands: reopen the window or quit for real.
+        let mut actions: Vec<UiAction> = Vec::new();
+
+        // A link handed over by the Chrome extension opens TaKaDL's own "Add link" window.
+        if self.add_dialog.is_none() {
+            if let Some(p) = snap.pending_adds.first() {
+                self.add_dialog = Some(AddDialog {
+                    url: p.url.clone(),
+                    name: p.filename.clone(),
+                    folder: String::new(),
+                    error: None,
+                });
+            }
+        }
+
+        // Tray icon commands: reopen the window, pause/resume everything or quit for real.
         let mut tray_cmds: Vec<sys::TrayCommand> = Vec::new();
         if let Some(rx) = &self.tray_rx {
             while let Ok(cmd) = rx.try_recv() {
@@ -541,10 +787,15 @@ impl eframe::App for UiApp {
         for cmd in tray_cmds {
             match cmd {
                 sys::TrayCommand::Show => {
+                    // The tray thread already did this; repeating it here keeps the window and
+                    // the UI in step for the frame that follows.
+                    sys::show_main_window();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
+                sys::TrayCommand::PauseAll => actions.push(UiAction::PauseAll),
+                sys::TrayCommand::ResumeAll => actions.push(UiAction::StartAll),
                 sys::TrayCommand::Exit => {
                     self.allow_close = true;
                     self.engine.save_now();
@@ -553,20 +804,24 @@ impl eframe::App for UiApp {
             }
         }
 
-        // Closing the window hides TaKaDL in the tray so downloads and the wake timer keep
-        // running. "Exit TaKaDL" in Settings (or the tray menu) really quits.
+        // Closing the window keeps the app alive: it is put away minimized in the tray (out of
+        // the taskbar), so a click on the tray icon reopens it. "Exit" in the bottom bar (or
+        // the tray menu) really quits.
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            // Minimized instead of hidden: a hidden window never repaints, which would freeze
+            // the UI thread and spin its event loop at full speed. See `sys::minimize_to_tray`.
+            // The last-resort fallback only minimizes too - the window is never fully hidden.
+            if !sys::minimize_to_tray() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
             let msg = if busy {
-                "TaKaDL is hidden in the tray and keeps downloading. Click the tray icon to reopen, or use Exit TaKaDL in Settings to quit."
+                "TaKaDL is in the tray and keeps downloading. Click the tray icon to reopen it, or use Exit App in the tray menu to quit."
             } else {
-                "TaKaDL is hidden in the tray. Click the tray icon to reopen, or use Exit TaKaDL in Settings to quit."
+                "TaKaDL is in the tray. Click the tray icon to reopen it, or use Exit App in the tray menu to quit."
             };
             self.engine.state.lock().unwrap().set_notice(msg);
         }
-
-        let mut actions: Vec<UiAction> = Vec::new();
 
         // ---------------- Header ----------------
         egui::TopBottomPanel::top("top")
@@ -648,9 +903,17 @@ impl eframe::App for UiApp {
                     let text = snap
                         .notice
                         .clone()
-                        .unwrap_or_else(|| "Ready. Keep TaKaDL open or minimized for scheduled downloads.".to_string());
+                        .unwrap_or_else(|| "Ready. Keep TaKaDL open or in the tray for scheduled downloads.".to_string());
                     ui.add(egui::Label::new(RichText::new(text).size(11.5).color(color)).truncate());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if btn(ui, "Exit", BtnKind::Danger, true)
+                            .on_hover_text("Quit TaKaDL completely, even if downloads or a schedule are active.")
+                            .clicked()
+                        {
+                            self.allow_close = true;
+                            self.engine.save_now();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
                         ui.label(RichText::new(format!("TaKaDL v{}  ·  github.com/Qaem-T/TaKaDL", APP_VERSION)).size(11.0).color(fg_muted()));
                         if sys::is_elevated() {
                             ui.label(RichText::new("Administrator").size(11.0).color(green()));
@@ -669,11 +932,14 @@ impl eframe::App for UiApp {
                 .frame(egui::Frame::NONE.fill(side_bg()).inner_margin(Margin::symmetric(16, 12)))
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 5.0;
-                        section_title(ui, "GENERAL");
-                        ui.label(RichText::new("Download folder").size(12.0).color(fg_dim()));
+                        ui.spacing_mut().item_spacing.y = 11.0;
+                        section_title(ui, "GENERAL", &mut self.help_open, HELP_GENERAL);
                         ui.horizontal(|ui| {
-                            let w = (ui.available_width() - 58.0).max(120.0);
+                            ui.label(RichText::new("Download folder").size(12.5).color(fg_dim()));
+                            help_btn(ui, &mut self.help_open, HELP_FOLDER);
+                            // Label, field and button share one line so the row stays compact.
+                            // 64px is reserved for the "Open" button plus the item spacing.
+                            let w = (ui.available_width() - 64.0).max(90.0);
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.folder_input)
                                     .desired_width(w)
@@ -690,55 +956,55 @@ impl eframe::App for UiApp {
                                 actions.push(UiAction::Open(self.config.download_dir.clone(), false));
                             }
                         });
-                        ui.label(RichText::new("New downloads are saved here. Existing items keep their path.").size(11.0).color(fg_muted()));
 
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Active downloads at once").size(12.5).color(fg_dim()));
+                            help_btn(ui, &mut self.help_open, HELP_ACTIVE);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.add(egui::DragValue::new(&mut self.config.max_concurrent).range(1..=5));
                             });
                         });
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Connections per network").size(12.5).color(fg_dim()));
+                            help_btn(ui, &mut self.help_open, HELP_CONN);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.add(egui::DragValue::new(&mut self.config.connections_per_network).range(1..=12));
                             });
                         });
-                        ui.checkbox(&mut self.config.auto_start, RichText::new("Start new links automatically").size(12.5));
-                        if ui
-                            .checkbox(
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.config.auto_start, RichText::new("Start new links automatically").size(12.5));
+                            help_btn(ui, &mut self.help_open, HELP_AUTO_DL);
+                        });
+                        ui.horizontal(|ui| {
+                            let resp = ui.checkbox(
                                 &mut self.config.autostart,
-                                RichText::new("Start with Windows (minimized in taskbar)").size(12.5),
-                            )
-                            .changed()
-                        {
-                            match sys::set_autostart_enabled(self.config.autostart) {
-                                Ok(()) => {
-                                    let msg = if self.config.autostart {
-                                        "TaKaDL will start minimized when you sign in to Windows."
-                                    } else {
-                                        "TaKaDL will no longer start with Windows."
-                                    };
-                                    self.engine.state.lock().unwrap().set_notice(msg);
-                                }
-                                Err(e) => {
-                                    self.config.autostart = !self.config.autostart;
-                                    self.engine
-                                        .state
-                                        .lock()
-                                        .unwrap()
-                                        .set_error(format!("Could not update Windows startup: {}", e));
+                                RichText::new("Start with Windows (hidden in tray)").size(12.5),
+                            );
+                            help_btn(ui, &mut self.help_open, HELP_WIN);
+                            if resp.changed() {
+                                match sys::set_autostart_enabled(self.config.autostart) {
+                                    Ok(()) => {
+                                        let msg = if self.config.autostart {
+                                            "TaKaDL will start hidden in the tray when you sign in to Windows."
+                                        } else {
+                                            "TaKaDL will no longer start with Windows."
+                                        };
+                                        self.engine.state.lock().unwrap().set_notice(msg);
+                                    }
+                                    Err(e) => {
+                                        self.config.autostart = !self.config.autostart;
+                                        self.engine
+                                            .state
+                                            .lock()
+                                            .unwrap()
+                                            .set_error(format!("Could not update Windows startup: {}", e));
+                                    }
                                 }
                             }
-                        }
-                        ui.label(
-                            RichText::new("Each enabled adapter gets its own connections; parts are shared across all of them, so faster links take more work.")
-                                .size(11.0)
-                                .color(fg_muted()),
-                        );
+                        });
 
-                        section_title(ui, "NETWORKS");
+                        section_title(ui, "NETWORKS", &mut self.help_open, HELP_NETS);
                         if self.ifaces.is_empty() {
                             ui.label(RichText::new("No active adapter with a gateway was found. Falling back to the Windows default route.").size(11.5).color(amber()));
                         }
@@ -772,7 +1038,7 @@ impl eframe::App for UiApp {
                             self.ifaces = self.engine.ifaces.lock().unwrap().clone();
                         }
 
-                        section_title(ui, "CHROME EXTENSION");
+                        section_title(ui, "CHROME EXTENSION", &mut self.help_open, HELP_EXT);
                         let ext_port = snap.extension_port;
                         let ext_online = snap
                             .extension_last_seen
@@ -804,64 +1070,72 @@ impl eframe::App for UiApp {
                         if btn(ui, "Show the intro card again", BtnKind::Ghost, true).clicked() {
                             actions.push(UiAction::ShowExtensionIntro);
                         }
-                        ui.label(
-                            RichText::new("Load unpacked from the extension folder to add it to Chrome. Download links you click in Chrome then show up here.")
-                                .size(11.0)
-                                .color(fg_muted()),
-                        );
 
                         ui.add_space(8.0);
-                        let arrow = if self.config.wake_open { "▼" } else { "▶" };
-                        let header = egui::Button::new(
-                            RichText::new(format!("{}  TIME", arrow))
-                                .size(10.5)
-                                .strong()
-                                .color(fg_muted()),
-                        )
-                        .frame(false);
-                        if ui.add(header).clicked() {
-                            self.config.wake_open = !self.config.wake_open;
-                        }
+                        ui.horizontal(|ui| {
+                            let arrow = if self.config.wake_open { "▼" } else { "▶" };
+                            let header = egui::Button::new(
+                                RichText::new(format!("{}  TIME", arrow))
+                                    .size(10.5)
+                                    .strong()
+                                    .color(fg_muted()),
+                            )
+                            .frame(false);
+                            if ui.add(header).clicked() {
+                                self.config.wake_open = !self.config.wake_open;
+                            }
+                            help_btn(ui, &mut self.help_open, HELP_TIME);
+                        });
                         if self.config.wake_open {
                             ui.add_space(3.0);
-                            ui.label(
-                                RichText::new("Only downloads added to the Time queue start in this window.")
-                                    .size(11.0)
-                                    .color(fg_muted()),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Date").size(12.0).color(fg_dim()));
-                                egui::ComboBox::from_id_salt("schedule_mode")
-                                    .selected_text(if self.config.sched_daily { "Every day" } else { "Date" })
-                                    .width(88.0)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut self.config.sched_daily, false, "Date");
-                                        ui.selectable_value(&mut self.config.sched_daily, true, "Every day");
+                            // A grid keeps the label and its select boxes in two fixed columns,
+                            // so Date, Start, End and After finishing all line up and every box
+                            // starts at the same x with the same gap after the text.
+                            egui::Grid::new("time_settings_grid")
+                                .num_columns(3)
+                                .spacing([16.0, 10.0])
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("Date").size(12.0).color(fg_dim()));
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        egui::ComboBox::from_id_salt("schedule_mode")
+                                            .selected_text(if self.config.sched_daily { "Every day" } else { "Date" })
+                                            .width(80.0)
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(&mut self.config.sched_daily, false, "Date");
+                                                ui.selectable_value(&mut self.config.sched_daily, true, "Every day");
+                                            });
+                                        ui.add_enabled(
+                                            !self.config.sched_daily,
+                                            egui::TextEdit::singleline(&mut self.config.sched_date)
+                                                .desired_width(80.0)
+                                                .font(FontId::new(12.5, FontFamily::Monospace)),
+                                        );
                                     });
-                                ui.add_enabled(
-                                    !self.config.sched_daily,
-                                    egui::TextEdit::singleline(&mut self.config.sched_date)
-                                        .desired_width(92.0)
-                                        .font(FontId::new(12.5, FontFamily::Monospace)),
-                                );
-                            });
-                            time_picker(ui, "Start", &mut self.config.sched_start);
-                            time_picker(ui, "End", &mut self.config.sched_end);
-                            ui.label(
-                                RichText::new("24-hour time: 00:00 is midnight, 03:00 is 3 AM, 12:00 is noon, 15:00 is 3 PM, 17:00 is 5 PM.")
-                                    .size(11.0)
-                                    .color(fg_muted()),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("After finishing").size(12.0).color(fg_dim()));
-                                egui::ComboBox::from_id_salt("power_action")
-                                    .selected_text(self.config.power_action.label())
-                                    .show_ui(ui, |ui| {
-                                        for a in [PowerAction::None, PowerAction::Sleep, PowerAction::Shutdown, PowerAction::Hibernate] {
-                                            ui.selectable_value(&mut self.config.power_action, a, a.label());
-                                        }
-                                    });
-                            });
+                                    help_btn(ui, &mut self.help_open, HELP_DATE);
+                                    ui.end_row();
+
+                                    ui.label(RichText::new("Start").size(12.0).color(fg_dim()));
+                                    time_controls(ui, "sched_start", &mut self.config.sched_start);
+                                    help_btn(ui, &mut self.help_open, HELP_START);
+                                    ui.end_row();
+
+                                    ui.label(RichText::new("End").size(12.0).color(fg_dim()));
+                                    time_controls(ui, "sched_end", &mut self.config.sched_end);
+                                    help_btn(ui, &mut self.help_open, HELP_END);
+                                    ui.end_row();
+
+                                    ui.label(RichText::new("After finishing").size(12.0).color(fg_dim()));
+                                    egui::ComboBox::from_id_salt("power_action")
+                                        .selected_text(self.config.power_action.label())
+                                        .show_ui(ui, |ui| {
+                                            for a in [PowerAction::None, PowerAction::Sleep, PowerAction::Shutdown, PowerAction::Hibernate] {
+                                                ui.selectable_value(&mut self.config.power_action, a, a.label());
+                                            }
+                                        });
+                                    help_btn(ui, &mut self.help_open, HELP_POWER);
+                                    ui.end_row();
+                                });
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 if btn(ui, "Start", BtnKind::Primary, true).clicked() {
@@ -920,20 +1194,26 @@ impl eframe::App for UiApp {
                                 ui.label(RichText::new(err).size(11.5).color(red()));
                             }
                         }
-                        ui.add_space(18.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                        if btn(ui, "Exit TaKaDL", BtnKind::Ghost, true)
-                            .on_hover_text("Quit TaKaDL completely, even if downloads or a schedule are active.")
-                            .clicked()
-                        {
-                            self.allow_close = true;
-                            self.engine.save_now();
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
                         ui.add_space(14.0);
                     });
                 });
+        }
+
+        // Small help box opened by the "?" buttons in Settings.
+        if let Some(text) = self.help_open {
+            let mut open = true;
+            egui::Window::new("Help")
+                .collapsible(false)
+                .resizable(false)
+                .default_width(300.0)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(text).size(12.0).color(fg()));
+                });
+            if !open {
+                self.help_open = None;
+            }
         }
 
         // ---------------- Central area ----------------
@@ -1104,6 +1384,10 @@ impl eframe::App for UiApp {
             }
         }
 
+        if self.add_dialog.is_some() {
+            self.add_link_window(ctx, &mut actions);
+        }
+
         if self.config != self.last_sent_config {
             self.last_sent_config = self.config.clone();
             actions.push(UiAction::SetConfig(self.config.clone()));
@@ -1111,7 +1395,14 @@ impl eframe::App for UiApp {
         for a in actions {
             self.apply(a, ctx);
         }
-        ctx.request_repaint_after(Duration::from_millis(if busy { 200 } else { 1000 }));
+        // Repaint cadence follows the real window state: in the tray (minimized) a slow tick is
+        // enough, and a hidden window must not be scheduled at all - the paint would never be
+        // delivered and the event loop would poll at full speed instead of sleeping.
+        if sys::main_window_visible() {
+            let ms = if busy { 200 } else { 5000 };
+            let ms = if sys::main_window_minimized() { ms.max(1000) } else { ms };
+            ctx.request_repaint_after(Duration::from_millis(ms));
+        }
     }
 }
 
@@ -1215,6 +1506,25 @@ fn draw_job(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<UiAction>) {
                     if btn(ui, "Remove", BtnKind::Danger, true).clicked() {
                         actions.push(UiAction::Remove(job.id));
                     }
+                    // Time queue toggle for any unfinished job: while a file is in the
+                    // Time queue the button reads "Remove from Time queue".
+                    if job.status != Status::Completed {
+                        if job.time_queue {
+                            if btn(ui, "Remove from Time queue", BtnKind::Ghost, true)
+                                .on_hover_text("Stop this download from running in the Time window.")
+                                .clicked()
+                            {
+                                actions.push(UiAction::UnscheduleFromTime(job.id));
+                            }
+                        } else if !job.status.is_active() {
+                            if btn(ui, "Add to Time queue", BtnKind::Secondary, true)
+                                .on_hover_text("Download this file only during the scheduled Time window.")
+                                .clicked()
+                            {
+                                actions.push(UiAction::ScheduleInTime(job.id));
+                            }
+                        }
+                    }
                     match &job.status {
                         Status::Completed => {
                             if let Some(p) = &job.final_path {
@@ -1234,19 +1544,6 @@ fn draw_job(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<UiAction>) {
                             }
                         }
                         Status::Paused | Status::Error(_) => {
-                            if job.time_queue {
-                                if btn(ui, "Remove from Time", BtnKind::Ghost, true)
-                                    .on_hover_text("Stop this download from running in the Time window.")
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::UnscheduleFromTime(job.id));
-                                }
-                            } else if btn(ui, "Add to Time queue", BtnKind::Secondary, true)
-                                .on_hover_text("Download this file only during the scheduled Time window.")
-                                .clicked()
-                            {
-                                actions.push(UiAction::ScheduleInTime(job.id));
-                            }
                             if btn(ui, "Resume", BtnKind::Secondary, true).clicked() {
                                 actions.push(UiAction::Resume(job.id));
                             }

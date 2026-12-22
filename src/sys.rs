@@ -3,7 +3,7 @@
 use chrono::{DateTime, Local, Utc};
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, FILETIME, HANDLE};
@@ -22,6 +22,7 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObject, CREATE_WAITABLE_TIMER_MANUAL_RESET,
 };
 
+use crate::engine::Engine;
 use crate::model::PowerAction;
 
 #[derive(Clone, Debug)]
@@ -547,6 +548,21 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
     run_powershell(&script)
 }
 
+/// Keeps the window minimized for `--startup`. Windows can show a window again right after it
+/// is created, so keep asking until it really sits as a taskbar button, then stop so a click
+/// from the user is never fought.
+pub fn start_minimized_in_taskbar() {
+    std::thread::spawn(|| {
+        for _ in 0..25 {
+            minimize_window_now();
+            if main_window_minimized() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    });
+}
+
 /// Minimizes TaKaDL's own window straight to a taskbar button, without activating it.
 /// Called once during window creation for `--startup` so the normal window position is kept
 /// and clicking the taskbar button restores the window on screen.
@@ -572,6 +588,104 @@ pub fn minimize_window_now() {
     }
 }
 
+/// Handle of TaKaDL's own top-level window, as long as it belongs to this process.
+fn own_main_window() -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+    let title: Vec<u16> = "TaKaDL\0".encode_utf16().collect();
+    let my_pid = std::process::id();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != my_pid {
+            return None;
+        }
+        Some(hwnd)
+    }
+}
+
+/// Puts the window away for "close to tray": it is minimized and dropped from the taskbar
+/// (WS_EX_TOOLWINDOW), so only the tray icon is left behind. The window is deliberately never
+/// fully hidden — a hidden window receives no paint messages at all, which stops the UI thread
+/// for good and leaves its event loop spinning at full speed, so neither the tray menu nor the
+/// extension could wake the app up again. A minimized window still paints, so the app keeps
+/// running normally in the background. Returns false when the window could not be found.
+pub fn minimize_to_tray() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, ShowWindow, SW_HIDE, SW_SHOWMINNOACTIVE, GWL_EXSTYLE,
+        WS_EX_TOOLWINDOW,
+    };
+    let hwnd = match own_main_window() {
+        Some(h) => h,
+        None => return false,
+    };
+    if TRAY_MIN.swap(true, Ordering::SeqCst) {
+        return true; // already in the tray
+    }
+    unsafe {
+        // Extended styles only take effect after a hide/show cycle.
+        ShowWindow(hwnd, SW_HIDE);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW as isize);
+        ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+    }
+    true
+}
+
+/// Is TaKaDL's own window on screen (minimized counts as on screen)?
+///
+/// Fails open: when the window cannot be looked up we assume it is visible, so the UI keeps
+/// repainting instead of silently going quiet.
+pub fn main_window_visible() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+    match own_main_window() {
+        Some(hwnd) => unsafe { IsWindowVisible(hwnd) != 0 },
+        None => true,
+    }
+}
+
+/// Is TaKaDL's own window currently minimized (i.e. sitting in the tray)?
+pub fn main_window_minimized() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+    own_main_window()
+        .map(|hwnd| unsafe { IsIconic(hwnd) != 0 })
+        .unwrap_or(false)
+}
+
+/// Brings TaKaDL's own window back on screen and gives it the focus. This talks to Win32
+/// directly instead of waiting for an egui frame, so it still works while the window sits in
+/// the tray. Returns false when the window was not found.
+pub fn show_main_window() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW,
+        ShowWindow, SW_HIDE, SW_RESTORE, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    };
+    let hwnd = match own_main_window() {
+        Some(h) => h,
+        None => return false,
+    };
+    unsafe {
+        if TRAY_MIN.swap(false, Ordering::SeqCst) {
+            // Back from the tray: the tool-window style has to go before the window can get a
+            // taskbar button again, which again needs a hide/show cycle.
+            ShowWindow(hwnd, SW_HIDE);
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_TOOLWINDOW as isize));
+            // SW_RESTORE both shows a hidden window and un-minimizes a minimized one.
+            ShowWindow(hwnd, SW_RESTORE);
+        } else if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        // The click that got us here counts as user input, so Windows allows taking the
+        // foreground; without this the window could come back behind other windows.
+        SetForegroundWindow(hwnd);
+        true
+    }
+}
+
 // ---------------------------------------------------------------------------
 // System tray icon (Shell_NotifyIcon). TaKaDL can keep running with its window
 // hidden: only the tray icon stays visible until the user reopens or exits it.
@@ -580,22 +694,99 @@ pub fn minimize_window_now() {
 #[derive(Clone, Copy, Debug)]
 pub enum TrayCommand {
     Show,
+    PauseAll,
+    ResumeAll,
     Exit,
 }
 
 static TRAY_TX: std::sync::Mutex<Option<std::sync::mpsc::Sender<TrayCommand>>> =
     std::sync::Mutex::new(None);
 static TRAY_WAKE: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
+/// Engine handle so the tray menu can pause/resume/quit even while the window is hidden
+/// and the UI thread is not painting.
+static TRAY_ENGINE: std::sync::Mutex<Option<Arc<Engine>>> = std::sync::Mutex::new(None);
+/// Handle of the hidden window that owns the tray icon, used to delete it on exit.
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
+/// Set while the main window sits minimized in the tray with the tool-window style on.
+static TRAY_MIN: AtomicBool = AtomicBool::new(false);
 
 const TRAY_ICON_ID: u32 = 1;
-const MENU_SHOW: usize = 1;
-const MENU_EXIT: usize = 2;
+const MENU_OPEN: usize = 1;
+const MENU_PAUSE: usize = 2;
+const MENU_RESUME: usize = 3;
+const MENU_EXIT: usize = 4;
 
 fn to_wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn tray_engine() -> Option<Arc<Engine>> {
+    TRAY_ENGINE.lock().ok().and_then(|g| g.clone())
+}
+
+/// Deletes the tray icon so no ghost icon stays behind after the process is gone.
+fn tray_remove_icon() {
+    use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIM_DELETE, NOTIFYICONDATAW};
+    let hwnd = TRAY_HWND.load(Ordering::SeqCst) as windows_sys::Win32::Foundation::HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = TRAY_ICON_ID;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}
+
+/// Asks the UI thread for a repaint, e.g. after a link arrived from the Chrome extension.
+/// Does nothing when the window is hidden: a repaint that cannot be delivered would leave the
+/// event loop polling at full speed.
+pub fn wake_ui() {
+    if !main_window_visible() {
+        return;
+    }
+    if let Ok(w) = TRAY_WAKE.lock() {
+        if let Some(f) = w.as_ref() {
+            f();
+        }
+    }
+}
+
 fn tray_send(cmd: TrayCommand) {
+    // The UI thread only paints while its window is visible, so the tray menu must not
+    // depend on it. Every action is therefore carried out right here as well, and then
+    // forwarded to the UI so the on-screen state follows once the window is back.
+    let quit = match cmd {
+        TrayCommand::Show => {
+            show_main_window();
+            false
+        }
+        TrayCommand::PauseAll => {
+            if let Some(e) = tray_engine() {
+                e.pause_all();
+            }
+            false
+        }
+        TrayCommand::ResumeAll => {
+            if let Some(e) = tray_engine() {
+                e.start_all();
+            }
+            false
+        }
+        TrayCommand::Exit => {
+            if let Some(e) = tray_engine() {
+                e.save_now();
+            }
+            tray_remove_icon();
+            true
+        }
+    };
+    if quit {
+        // Same way eframe itself quits: save first, then leave without waiting for a frame.
+        std::process::exit(0);
+    }
     if let Ok(g) = TRAY_TX.lock() {
         if let Some(tx) = g.as_ref() {
             let _ = tx.send(cmd);
@@ -616,9 +807,13 @@ unsafe fn tray_show_menu(hwnd: windows_sys::Win32::Foundation::HWND) {
     if menu.is_null() {
         return;
     }
-    let show = to_wide_z("Show TaKaDL");
-    let exit = to_wide_z("Exit TaKaDL");
-    AppendMenuW(menu, MF_STRING, MENU_SHOW, show.as_ptr());
+    let open = to_wide_z("Open App");
+    let pause = to_wide_z("Pause All");
+    let resume = to_wide_z("Resume All");
+    let exit = to_wide_z("Exit App");
+    AppendMenuW(menu, MF_STRING, MENU_OPEN, open.as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_PAUSE, pause.as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_RESUME, resume.as_ptr());
     AppendMenuW(menu, MF_STRING, MENU_EXIT, exit.as_ptr());
     let mut pos = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pos);
@@ -633,11 +828,35 @@ unsafe fn tray_show_menu(hwnd: windows_sys::Win32::Foundation::HWND) {
         std::ptr::null(),
     );
     DestroyMenu(menu);
+    // Without this the menu stays around and the next right-click misbehaves.
+    PostMessageW(hwnd, WM_NULL, 0, 0);
     match cmd as usize {
-        MENU_SHOW => tray_send(TrayCommand::Show),
+        MENU_OPEN => tray_send(TrayCommand::Show),
+        MENU_PAUSE => tray_send(TrayCommand::PauseAll),
+        MENU_RESUME => tray_send(TrayCommand::ResumeAll),
         MENU_EXIT => tray_send(TrayCommand::Exit),
         _ => {}
     }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Shows the tray menu, but at most once per right-click: some shells deliver both
+/// `WM_RBUTTONUP` and `WM_CONTEXTMENU` for the same click.
+unsafe fn tray_show_menu_once(hwnd: windows_sys::Win32::Foundation::HWND) {
+    static LAST_MENU_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_ms();
+    let last = LAST_MENU_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 500 {
+        return;
+    }
+    LAST_MENU_MS.store(now, Ordering::Relaxed);
+    tray_show_menu(hwnd);
 }
 
 unsafe extern "system" fn tray_wndproc(
@@ -655,15 +874,17 @@ unsafe extern "system" fn tray_wndproc(
             // in the high word), so mask it before comparing.
             match (lparam as u32) & 0xFFFF {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => tray_send(TrayCommand::Show),
-                // Windows sends WM_CONTEXTMENU (after WM_RBUTTONUP) for a right-click.
-                WM_CONTEXTMENU => tray_show_menu(hwnd),
+                // Shells differ: some send WM_CONTEXTMENU, others only WM_RBUTTONUP.
+                WM_CONTEXTMENU | WM_RBUTTONUP => tray_show_menu_once(hwnd),
                 _ => {}
             }
             0
         }
         WM_COMMAND => {
             match (wparam & 0xFFFF) as usize {
-                MENU_SHOW => tray_send(TrayCommand::Show),
+                MENU_OPEN => tray_send(TrayCommand::Show),
+                MENU_PAUSE => tray_send(TrayCommand::PauseAll),
+                MENU_RESUME => tray_send(TrayCommand::ResumeAll),
                 MENU_EXIT => tray_send(TrayCommand::Exit),
                 _ => {}
             }
@@ -717,6 +938,7 @@ unsafe fn tray_thread() {
     if hwnd.is_null() {
         return;
     }
+    TRAY_HWND.store(hwnd as isize, Ordering::SeqCst);
     let mut icon = LoadImageW(
         hinst,
         1 as *const u16,
@@ -752,11 +974,16 @@ unsafe fn tray_thread() {
 
 /// Creates the tray icon on a background thread and returns the receiver the UI polls for
 /// "show" and "exit" commands. The icon uses the app icon embedded in the exe. `wake` is called
-/// whenever a command arrives so the UI can repaint even while its window is hidden.
-pub fn start_tray(wake: impl Fn() + Send + 'static) -> Result<std::sync::mpsc::Receiver<TrayCommand>, String> {
+/// whenever a command arrives so the UI can repaint even while its window is hidden. The engine
+/// handle lets the tray menu act on downloads even when no UI frame runs.
+pub fn start_tray(
+    engine: Arc<Engine>,
+    wake: impl Fn() + Send + 'static,
+) -> Result<std::sync::mpsc::Receiver<TrayCommand>, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     *TRAY_TX.lock().unwrap() = Some(tx);
     *TRAY_WAKE.lock().unwrap() = Some(Box::new(wake));
+    *TRAY_ENGINE.lock().unwrap() = Some(engine);
     std::thread::Builder::new()
         .name("takadl-tray".into())
         .spawn(|| unsafe { tray_thread() })

@@ -163,6 +163,9 @@ async fn ext_handle_inner(stream: &mut TcpStream, engine: &Arc<Engine>) -> std::
                 serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
             let start_now = value.get("start_now").and_then(|v| v.as_bool()).unwrap_or(false);
             let force_queue = value.get("queue").and_then(|v| v.as_bool()).unwrap_or(false);
+            // "Add to time queue": the link waits for the armed Time window instead of
+            // downloading now or sitting in the normal queue.
+            let time_queue = value.get("time_queue").and_then(|v| v.as_bool()).unwrap_or(false);
             let folder = value
                 .get("folder")
                 .and_then(|v| v.as_str())
@@ -172,8 +175,11 @@ async fn ext_handle_inner(stream: &mut TcpStream, engine: &Arc<Engine>) -> std::
             let mut added = 0usize;
             if let Some(u) = value.get("url").and_then(|v| v.as_str()) {
                 let name = value.get("filename").and_then(|v| v.as_str()).map(|s| s.to_string());
-                if engine.add_link_named(u, name.as_deref(), start_now, force_queue, folder.clone()) {
+                if let Some(id) = engine.add_link_named(u, name.as_deref(), start_now, force_queue, folder.clone()) {
                     added += 1;
+                    if time_queue {
+                        engine.add_to_time_queue(id);
+                    }
                 }
             } else {
                 let mut links: Vec<String> = Vec::new();
@@ -189,8 +195,11 @@ async fn ext_handle_inner(stream: &mut TcpStream, engine: &Arc<Engine>) -> std::
                     links.extend(extract_links(t));
                 }
                 for u in links {
-                    if engine.add_link_named(&u, None, start_now, force_queue, None) {
+                    if let Some(id) = engine.add_link_named(&u, None, start_now, force_queue, None) {
                         added += 1;
+                        if time_queue {
+                            engine.add_to_time_queue(id);
+                        }
                     }
                 }
             }
@@ -199,11 +208,14 @@ async fn ext_handle_inner(stream: &mut TcpStream, engine: &Arc<Engine>) -> std::
                 st.extension_last_seen = Some(Local::now());
                 if added > 0 {
                     st.extension_added += added as u64;
-                    st.set_notice(format!(
-                        "Added {} link(s) from Chrome{}.",
-                        added,
-                        if start_now { " and started the download" } else { "" }
-                    ));
+                    // The Time queue already posted its own message about when the link runs.
+                    if !time_queue {
+                        st.set_notice(format!(
+                            "Added {} link(s) from Chrome{}.",
+                            added,
+                            if start_now { " and started the download" } else { "" }
+                        ));
+                    }
                 } else {
                     st.set_error("The Chrome extension sent no usable http(s) link.");
                 }
@@ -234,12 +246,69 @@ async fn ext_handle_inner(stream: &mut TcpStream, engine: &Arc<Engine>) -> std::
             };
             ext_reply(stream, "200 OK", "application/json", &body, allowed).await
         }
+        // The Chrome extension hands a link over instead of showing a page inside Chrome:
+        // TaKaDL opens its own "Add link" window for it and the user decides there.
+        ("POST", "/api/prompt") => {
+            if !client_header {
+                return ext_reply(
+                    stream,
+                    "403 Forbidden",
+                    "application/json",
+                    "{\"ok\":false,\"error\":\"missing client header\"}",
+                    allowed,
+                )
+                .await;
+            }
+            let text = String::from_utf8_lossy(&body).to_string();
+            let value: serde_json::Value =
+                serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+            let url = value
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return ext_reply(
+                    stream,
+                    "200 OK",
+                    "application/json",
+                    "{\"ok\":false,\"error\":\"bad link\"}",
+                    allowed,
+                )
+                .await;
+            }
+            let filename = value
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            {
+                let mut st = engine.state.lock().unwrap();
+                st.extension_last_seen = Some(Local::now());
+                // Chrome can hand over the same link twice; one window is enough.
+                if !st.pending_adds.iter().any(|p| p.url == url) {
+                    st.pending_adds.push(PendingAdd { url, filename });
+                    // A closed window must never let the list grow without limit.
+                    if st.pending_adds.len() > 8 {
+                        st.pending_adds.remove(0);
+                    }
+                }
+            }
+            // Bring the window back from the tray and draw the dialog right away.
+            sys::show_main_window();
+            sys::wake_ui();
+            ext_reply(stream, "200 OK", "application/json", "{\"ok\":true}", allowed).await
+        }
         ("POST", "/api/show") => {
             {
                 let mut st = engine.state.lock().unwrap();
                 st.extension_last_seen = Some(Local::now());
                 st.extension_focus_requested = true;
             }
+            // The window may be hidden in the tray with no UI frames running, so it is
+            // brought back with a direct Win32 call instead of waiting for a repaint.
+            sys::show_main_window();
+            sys::wake_ui();
             ext_reply(stream, "200 OK", "application/json", "{\"ok\":true}", allowed).await
         }
         _ => {
@@ -466,7 +535,8 @@ impl Engine {
 
     /// Adds a single link, optionally overriding the file name and save folder. Used by the
     /// Chrome extension, which knows the real download name even when the URL itself has none.
-    /// `force_queue` keeps the job paused until the user starts it.
+    /// `force_queue` keeps the job paused until the user starts it. Returns the id of the new
+    /// job so the caller can move it into the Time queue, or `None` when the URL was rejected.
     pub fn add_link_named(
         &self,
         url: &str,
@@ -474,10 +544,10 @@ impl Engine {
         download_now: bool,
         force_queue: bool,
         save_dir: Option<PathBuf>,
-    ) -> bool {
+    ) -> Option<u64> {
         let url = url.trim();
         if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return false;
+            return None;
         }
         let name = filename
             .map(|n| {
@@ -531,7 +601,7 @@ impl Engine {
         }
         drop(st);
         self.mark_dirty();
-        true
+        Some(id)
     }
 
     /// Starts the loopback HTTP bridge used by the bundled Chrome extension. It listens only

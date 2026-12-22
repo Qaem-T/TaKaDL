@@ -85,7 +85,7 @@ fn main() {
             // Autostart at sign-in: go straight from window creation to a minimized taskbar
             // button without showing the window on screen.
             if startup {
-                sys::minimize_window_now();
+                sys::start_minimized_in_taskbar();
             }
             Ok(Box::new(ui::UiApp::new(cc, eng)))
         }),

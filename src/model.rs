@@ -258,6 +258,16 @@ pub struct State {
     pub extension_last_seen: Option<chrono::DateTime<chrono::Local>>,
     pub extension_added: u64,
     pub extension_focus_requested: bool,
+    /// Links Chrome handed over so TaKaDL can show its own "Add link" window. Runtime only.
+    pub pending_adds: Vec<PendingAdd>,
+}
+
+/// One link the Chrome extension passed to the app instead of showing a page in Chrome.
+/// TaKaDL opens its own small "Add link" window for it and the user decides what happens.
+#[derive(Clone, Debug)]
+pub struct PendingAdd {
+    pub url: String,
+    pub filename: String,
 }
 
 impl Default for State {
@@ -277,6 +287,7 @@ impl Default for State {
             extension_last_seen: None,
             extension_added: 0,
             extension_focus_requested: false,
+            pending_adds: Vec::new(),
         }
     }
 }
@@ -512,16 +523,6 @@ pub fn hhmm_parts(value: &str) -> (u32, u32) {
 /// Joins an hour and minute into the stored "HH:MM" (24-hour) form.
 pub fn hhmm_string(hour: u32, minute: u32) -> String {
     format!("{:02}:{:02}", hour.min(23), minute.min(59))
-}
-
-/// Plain-language part of the day, so the 24-hour select boxes are easy to read.
-pub fn part_of_day(hour: u32) -> &'static str {
-    match hour {
-        0..=4 => "night",
-        5..=11 => "morning",
-        12..=16 => "afternoon",
-        _ => "evening",
-    }
 }
 
 #[cfg(test)]

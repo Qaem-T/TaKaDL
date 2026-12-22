@@ -99,6 +99,31 @@ async function showApp() {
   }
 }
 
+// Hands a link to the running app so TaKaDL shows its own "Add link" window. The extension
+// only falls back to its own page inside Chrome when the app cannot take the link.
+async function askApp(url, filename) {
+  const port = await findPort();
+  if (!port) return { ok: false, error: "not-running" };
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/api/prompt`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...CLIENT_HEADER },
+      body: JSON.stringify({ url: url, filename: filename || "" }),
+    });
+    return await r.json();
+  } catch (e) {
+    cachedPort = null;
+    return { ok: false, error: String(e) };
+  }
+}
+
+async function handToApp(url, filename) {
+  const res = await askApp(url, filename);
+  if (res && res.ok) return true;
+  openPrompt(url, filename);
+  return false;
+}
+
 // ---- Handled-URL memory (prevents replay after a Chrome restart) ----
 async function loadHandled() {
   const stored = await chrome.storage.local.get(HANDLED_KEY);
@@ -140,7 +165,10 @@ function promptUrl(url, filename) {
 }
 
 function openPrompt(url, filename) {
-  const w = 540;
+  // Fallback only: used when TaKaDL is not reachable, because then the app cannot show its own
+  // window. A popup has no tabs or address bar, so it still reads like a small dialog.
+  const type = "popup";
+  const w = 660;
   const h = 430;
   chrome.windows.getLastFocused({}, (win) => {
     let left = 120;
@@ -149,15 +177,24 @@ function openPrompt(url, filename) {
       left = Math.max(0, Math.round(win.left + (win.width - w) / 2));
       top = Math.max(0, Math.round(win.top + (win.height - h) / 2));
     }
-    chrome.windows.create({
-      url: promptUrl(url, filename),
-      type: "popup",
-      width: w,
-      height: h,
-      left,
-      top,
-      focused: true,
-    });
+    chrome.windows.create(
+      {
+        url: promptUrl(url, filename),
+        type: type,
+        width: w,
+        height: h,
+        left,
+        top,
+        focused: true,
+      },
+      (created) => {
+        // Some Chrome builds ignore the bounds above; enforce them once more so the
+        // window always comes out rectangular and centered.
+        if (created && typeof created.id === "number") {
+          chrome.windows.update(created.id, { left, top, width: w, height: h, focused: true });
+        }
+      }
+    );
   });
 }
 
@@ -211,7 +248,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
   } catch (e) {
     // Nothing to erase.
   }
-  openPrompt(url, item.filename || "");
+  await handToApp(url, item.filename || "");
 });
 
 function buildMenus() {
@@ -242,7 +279,7 @@ chrome.runtime.onStartup.addListener(() => {
 
 chrome.contextMenus.onClicked.addListener((info) => {
   const url = info.linkUrl || info.srcUrl || info.pageUrl;
-  if (url) openPrompt(url, "");
+  if (url) handToApp(url, "");
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -267,7 +304,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       sendResponse({ ok: true });
       return false;
     case "open-prompt":
-      openPrompt(msg.url || "", msg.filename || "");
+      handToApp(msg.url || "", msg.filename || "");
       sendResponse({ ok: true });
       return false;
     default:
