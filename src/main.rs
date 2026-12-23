@@ -70,6 +70,10 @@ fn main() {
             .with_inner_size([1080.0, 720.0])
             .with_min_inner_size([880.0, 580.0])
             .with_title("TaKaDL")
+            // Autostart: the first UI frame asks winit to minimize the window, so it never
+            // flashes on screen and only the tray icon shows (and its taskbar button is
+            // removed). Normal launches show it right away and the UI centers it on the screen.
+            .with_visible(!startup)
             .with_icon(eframe::egui::IconData {
                 rgba: ICON_RGBA.to_vec(),
                 width: ICON_SIZE,
@@ -82,10 +86,10 @@ fn main() {
         "TaKaDL",
         options,
         Box::new(move |cc| {
-            // Autostart at sign-in: go straight from window creation to a minimized taskbar
-            // button without showing the window on screen.
+            // Autostart at sign-in: start minimized through winit/egui so only the tray icon
+            // shows; a tray click later restores the window on screen.
             if startup {
-                sys::start_minimized_in_taskbar();
+                sys::start_hidden_in_tray();
             }
             Ok(Box::new(ui::UiApp::new(cc, eng)))
         }),

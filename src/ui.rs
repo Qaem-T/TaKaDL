@@ -171,6 +171,8 @@ pub struct UiApp {
     help_open: Option<&'static str>,
     /// The "Add link" window opened for a link handed over by the Chrome extension.
     add_dialog: Option<AddDialog>,
+    /// Center the window on the screen once it is first visible and not minimized.
+    center_once: bool,
 }
 
 impl UiApp {
@@ -239,6 +241,7 @@ impl UiApp {
             details_job: None,
             help_open: None,
             add_dialog: None,
+            center_once: true,
         }
     }
 
@@ -751,10 +754,33 @@ impl eframe::App for UiApp {
             self.ifaces = self.engine.ifaces.lock().unwrap().clone();
         }
 
+        // Autostart at sign-in: ask winit to minimize the window on the first frame, so winit's
+        // own window state stays in sync and a later tray click restores it on screen.
+        if sys::take_startup_minimize() {
+            let _ = sys::minimize_to_tray();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        // Requests from the engine's HTTP endpoint (`/api/show`, `/api/prompt`): the calling
+        // thread only flags the request, the restore itself must run here on the UI thread.
+        if sys::take_show_request() {
+            sys::mark_window_shown();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+
         let snap: State = self.engine.state.lock().unwrap().clone();
+        // Open the main window in the middle of the screen on a normal launch.
+        if self.center_once && sys::main_window_visible() && !sys::main_window_minimized() {
+            if let Some(cmd) = egui::ViewportCommand::center_on_screen(ctx) {
+                ctx.send_viewport_cmd(cmd);
+                self.center_once = false;
+            }
+        }
         if snap.extension_focus_requested {
             // Also pulls the window out of the tray in case it was closed.
-            sys::show_main_window();
+            sys::mark_window_shown();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.engine.state.lock().unwrap().extension_focus_requested = false;
@@ -787,9 +813,9 @@ impl eframe::App for UiApp {
         for cmd in tray_cmds {
             match cmd {
                 sys::TrayCommand::Show => {
-                    // The tray thread already did this; repeating it here keeps the window and
-                    // the UI in step for the frame that follows.
-                    sys::show_main_window();
+                    // Restore through winit/egui viewport commands, never Win32 ShowWindow, so
+                    // winit's window state and the restore position stay consistent.
+                    sys::mark_window_shown();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -810,11 +836,11 @@ impl eframe::App for UiApp {
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             // Minimized instead of hidden: a hidden window never repaints, which would freeze
-            // the UI thread and spin its event loop at full speed. See `sys::minimize_to_tray`.
-            // The last-resort fallback only minimizes too - the window is never fully hidden.
-            if !sys::minimize_to_tray() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            }
+            // the UI thread and spin its event loop at full speed. Minimizing through winit
+            // (instead of Win32 ShowWindow) keeps its window state consistent, so restoring
+            // from the tray always brings the window back at its old on-screen position.
+            let _ = sys::minimize_to_tray();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             let msg = if busy {
                 "TaKaDL is in the tray and keeps downloading. Click the tray icon to reopen it, or use Exit App in the tray menu to quit."
             } else {

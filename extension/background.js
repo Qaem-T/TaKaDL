@@ -99,29 +99,20 @@ async function showApp() {
   }
 }
 
-// Hands a link to the running app so TaKaDL shows its own "Add link" window. The extension
-// only falls back to its own page inside Chrome when the app cannot take the link.
-async function askApp(url, filename) {
-  const port = await findPort();
-  if (!port) return { ok: false, error: "not-running" };
+// Opens the "Add link" page as a new tab right next to the active tab in the same Chrome
+// window, and remembers the current tab as its opener so closing it returns the user there.
+async function openPromptTab(url, filename) {
+  const target = promptUrl(url, filename);
+  const opts = { url: target, active: true };
   try {
-    const r = await fetch(`http://127.0.0.1:${port}/api/prompt`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...CLIENT_HEADER },
-      body: JSON.stringify({ url: url, filename: filename || "" }),
-    });
-    return await r.json();
-  } catch (e) {
-    cachedPort = null;
-    return { ok: false, error: String(e) };
-  }
-}
-
-async function handToApp(url, filename) {
-  const res = await askApp(url, filename);
-  if (res && res.ok) return true;
-  openPrompt(url, filename);
-  return false;
+    const [active] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (active && typeof active.windowId === "number") {
+      opts.windowId = active.windowId;
+      opts.index = (typeof active.index === "number" ? active.index : 0) + 1;
+    }
+    if (active && typeof active.id === "number") opts.openerTabId = active.id;
+  } catch (e) {}
+  await chrome.tabs.create(opts);
 }
 
 // ---- Handled-URL memory (prevents replay after a Chrome restart) ----
@@ -164,38 +155,18 @@ function promptUrl(url, filename) {
   return `${base}?${q}`;
 }
 
-function openPrompt(url, filename) {
-  // Fallback only: used when TaKaDL is not reachable, because then the app cannot show its own
-  // window. A popup has no tabs or address bar, so it still reads like a small dialog.
-  const type = "popup";
-  const w = 660;
-  const h = 430;
-  chrome.windows.getLastFocused({}, (win) => {
-    let left = 120;
-    let top = 100;
-    if (win && typeof win.left === "number" && typeof win.width === "number") {
-      left = Math.max(0, Math.round(win.left + (win.width - w) / 2));
-      top = Math.max(0, Math.round(win.top + (win.height - h) / 2));
-    }
-    chrome.windows.create(
-      {
-        url: promptUrl(url, filename),
-        type: type,
-        width: w,
-        height: h,
-        left,
-        top,
-        focused: true,
-      },
-      (created) => {
-        // Some Chrome builds ignore the bounds above; enforce them once more so the
-        // window always comes out rectangular and centered.
-        if (created && typeof created.id === "number") {
-          chrome.windows.update(created.id, { left, top, width: w, height: h, focused: true });
-        }
+async function closePromptTab(tab, sendResponse) {
+  if (tab && typeof tab.id === "number") {
+    try {
+      if (typeof tab.openerTabId === "number") {
+        await chrome.tabs.update(tab.openerTabId, { active: true });
       }
-    );
-  });
+      await chrome.tabs.remove(tab.id);
+      if (sendResponse) sendResponse({ ok: true });
+      return;
+    } catch (e) {}
+  }
+  if (sendResponse) sendResponse({ ok: false });
 }
 
 function downloadInChrome(url) {
@@ -248,7 +219,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
   } catch (e) {
     // Nothing to erase.
   }
-  await handToApp(url, item.filename || "");
+  await openPromptTab(url, item.filename || "");
 });
 
 function buildMenus() {
@@ -279,7 +250,7 @@ chrome.runtime.onStartup.addListener(() => {
 
 chrome.contextMenus.onClicked.addListener((info) => {
   const url = info.linkUrl || info.srcUrl || info.pageUrl;
-  if (url) handToApp(url, "");
+  if (url) openPromptTab(url, "");
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -304,9 +275,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       sendResponse({ ok: true });
       return false;
     case "open-prompt":
-      handToApp(msg.url || "", msg.filename || "");
+      openPromptTab(msg.url || "", msg.filename || "");
       sendResponse({ ok: true });
       return false;
+    case "close-tab":
+      closePromptTab(_sender && _sender.tab, sendResponse);
+      return true;
     default:
       return false;
   }

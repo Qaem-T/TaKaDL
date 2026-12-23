@@ -71,10 +71,35 @@ textarea { min-height: 76px; }
 .folder-row { display: flex; gap: 8px; }
 .folder-row input { flex: 1 1 auto; min-width: 0; }
 .folder-row button { flex: 0 0 auto; white-space: nowrap; }
-/* Fixed rectangular content: the window is created at an exact size, so the page fills it
-   completely - no scrollbars and nothing clipped, whatever the frame turns out to be. The
-   minimums only matter if Chrome ever falls back to sizing the window from the page. */
-body.prompt { width: 100%; min-width: 560px; height: 100vh; min-height: 360px; overflow: hidden; }
+/* Prompt page shown in its own Chrome tab: the card sits in the middle of the page, both
+   horizontally and vertically, whatever the window size. */
+body.prompt {
+  width: 100%;
+  min-height: 100vh;
+  margin: 0;
+  padding: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow-x: hidden;
+}
+
+body.prompt .wrap {
+  width: 100%;
+  max-width: 620px;
+  padding: 22px 24px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.16);
+}
+
+body.prompt h1 { font-size: 18px; margin: 0 0 4px; }
+body.prompt .sub { font-size: 12.5px; margin: 0 0 14px; }
+body.prompt label { font-size: 12px; margin: 10px 0 4px; }
+body.prompt input[type="text"] { padding: 9px 11px; font-size: 13.5px; }
+body.prompt .row { margin-top: 16px; gap: 8px; }
+body.prompt button { padding: 8px 14px; }
 
 .row {
   display: flex;

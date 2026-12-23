@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "TaKaDL",
-  "version": "0.3.1",
+  "version": "0.3.3",
   "description": "Send download links from Chrome to the TaKaDL download manager.",
   "minimum_chrome_version": "102",
   "permissions": [

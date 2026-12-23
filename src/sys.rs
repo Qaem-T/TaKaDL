@@ -548,44 +548,119 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
     run_powershell(&script)
 }
 
-/// Keeps the window minimized for `--startup`. Windows can show a window again right after it
-/// is created, so keep asking until it really sits as a taskbar button, then stop so a click
-/// from the user is never fought.
-pub fn start_minimized_in_taskbar() {
-    std::thread::spawn(|| {
-        for _ in 0..25 {
-            minimize_window_now();
-            if main_window_minimized() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-    });
+// Minimal ITaskbarList vtable (shell32). Winit uses the same shell interface internally.
+#[repr(C)]
+struct ITaskbarListVtbl {
+    query_interface:
+        unsafe extern "system" fn(*mut std::ffi::c_void, *const windows_sys::core::GUID, *mut *mut std::ffi::c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    hr_init: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+    add_tab: unsafe extern "system" fn(*mut std::ffi::c_void, windows_sys::Win32::Foundation::HWND) -> i32,
+    delete_tab: unsafe extern "system" fn(*mut std::ffi::c_void, windows_sys::Win32::Foundation::HWND) -> i32,
+    activate_tab: unsafe extern "system" fn(*mut std::ffi::c_void, windows_sys::Win32::Foundation::HWND) -> i32,
+    set_active_alt: unsafe extern "system" fn(*mut std::ffi::c_void, windows_sys::Win32::Foundation::HWND) -> i32,
 }
 
-/// Minimizes TaKaDL's own window straight to a taskbar button, without activating it.
-/// Called once during window creation for `--startup` so the normal window position is kept
-/// and clicking the taskbar button restores the window on screen.
-pub fn minimize_window_now() {
-    let title: Vec<u16> = "TaKaDL\0".encode_utf16().collect();
-    let my_pid = std::process::id();
+#[repr(C)]
+struct ITaskbarList {
+    vtbl: *const ITaskbarListVtbl,
+}
+
+/// Adds or removes the window's taskbar button through the shell's ITaskbarList. Unlike
+/// WS_EX_TOOLWINDOW this leaves the normal title bar alone (minimize, maximize and a full-size
+/// close button all keep working). Safe to call repeatedly.
+fn set_taskbar_button(hwnd: windows_sys::Win32::Foundation::HWND, show: bool) {
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
     unsafe {
-        let hwnd = windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW(
-            std::ptr::null(),
-            title.as_ptr(),
-        );
-        if hwnd.is_null() {
-            return;
+        let init = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let clsid = GUID::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
+        let iid = GUID::from_u128(0x56fdf342_fd6d_11d0_958a_006097c9a090);
+        let mut obj: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(&clsid, std::ptr::null_mut(), CLSCTX_ALL, &iid, &mut obj);
+        if hr >= 0 && !obj.is_null() {
+            let list = obj as *mut ITaskbarList;
+            let vtbl = (*list).vtbl;
+            if ((*vtbl).hr_init)(obj) >= 0 {
+                if show {
+                    ((*vtbl).add_tab)(obj, hwnd);
+                } else {
+                    ((*vtbl).delete_tab)(obj, hwnd);
+                }
+            }
+            ((*vtbl).release)(obj);
         }
-        let mut pid: u32 = 0;
-        windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == my_pid {
-            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
-                hwnd,
-                windows_sys::Win32::UI::WindowsAndMessaging::SW_MINIMIZE,
-            );
+        if init >= 0 {
+            CoUninitialize();
         }
     }
+}
+
+/// Starts tray mode for `--startup`: the first UI frame asks winit/egui to minimize the window
+/// (never the other way around), and the taskbar watcher keeps its button out of the taskbar so
+/// only the tray icon is left. The window is never hidden, because a hidden window stops
+/// repainting and leaves the event loop spinning.
+pub fn start_hidden_in_tray() {
+    STARTUP_MINIMIZE.store(true, Ordering::SeqCst);
+    ensure_tray_watcher();
+}
+
+/// True exactly once when the UI should start minimized in the tray (autostart at sign-in).
+pub fn take_startup_minimize() -> bool {
+    STARTUP_MINIMIZE.swap(false, Ordering::SeqCst)
+}
+
+/// Keeps the taskbar button removed while TaKaDL sits in the tray. Winit/egui own the real
+/// minimized state; this thread only calls ITaskbarList, which leaves winit's window styles and
+/// restore position untouched. If the window is restored by the shell (taskbar, Alt+Tab, ...),
+/// tray mode ends and its taskbar button is put back.
+fn ensure_tray_watcher() {
+    if TRAY_WATCH_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+        // Check often right after entering tray mode (the shell creates the button when the
+        // window minimizes and Explorer may still be starting at sign-in), then slow down so
+        // sitting in the tray stays cheap while still undoing an Explorer restart.
+        let mut fast_until: Option<std::time::Instant> = None;
+        loop {
+            let sleep_ms = {
+                let _guard = match TRAY_LOCK.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                if !TRAY_MIN.load(Ordering::SeqCst) {
+                    fast_until = None;
+                    1000
+                } else {
+                    let now = std::time::Instant::now();
+                    let until = *fast_until
+                        .get_or_insert_with(|| now + std::time::Duration::from_secs(2));
+                    if let Some(hwnd) = own_main_window() {
+                        unsafe {
+                            if IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+                                // Restored some other way (taskbar, Alt+Tab, ...): leave tray mode.
+                                TRAY_MIN.store(false, Ordering::SeqCst);
+                                set_taskbar_button(hwnd, true);
+                            } else {
+                                set_taskbar_button(hwnd, false);
+                            }
+                        }
+                    }
+                    if now < until {
+                        150
+                    } else {
+                        750
+                    }
+                }
+            };
+            std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+        }
+    });
 }
 
 /// Handle of TaKaDL's own top-level window, as long as it belongs to this process.
@@ -607,32 +682,31 @@ fn own_main_window() -> Option<windows_sys::Win32::Foundation::HWND> {
     }
 }
 
-/// Puts the window away for "close to tray": it is minimized and dropped from the taskbar
-/// (WS_EX_TOOLWINDOW), so only the tray icon is left behind. The window is deliberately never
+/// Puts the window away for "close to tray": it is minimized through winit/egui and its taskbar
+/// button is removed, so only the tray icon is left behind. The window is deliberately never
 /// fully hidden — a hidden window receives no paint messages at all, which stops the UI thread
 /// for good and leaves its event loop spinning at full speed, so neither the tray menu nor the
 /// extension could wake the app up again. A minimized window still paints, so the app keeps
 /// running normally in the background. Returns false when the window could not be found.
 pub fn minimize_to_tray() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, ShowWindow, SW_HIDE, SW_SHOWMINNOACTIVE, GWL_EXSTYLE,
-        WS_EX_TOOLWINDOW,
-    };
-    let hwnd = match own_main_window() {
-        Some(h) => h,
-        None => return false,
-    };
-    if TRAY_MIN.swap(true, Ordering::SeqCst) {
-        return true; // already in the tray
+    ensure_tray_watcher();
+    let hwnd = own_main_window();
+    let _guard = TRAY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    TRAY_MIN.store(true, Ordering::SeqCst);
+    if let Some(h) = hwnd {
+        set_taskbar_button(h, false);
     }
-    unsafe {
-        // Extended styles only take effect after a hide/show cycle.
-        ShowWindow(hwnd, SW_HIDE);
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW as isize);
-        ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+    hwnd.is_some()
+}
+
+/// Leaves tray mode and puts the taskbar button back. Called by the UI thread right before it
+/// sends the viewport commands that restore the window.
+pub fn mark_window_shown() {
+    let _guard = TRAY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    TRAY_MIN.store(false, Ordering::SeqCst);
+    if let Some(hwnd) = own_main_window() {
+        set_taskbar_button(hwnd, true);
     }
-    true
 }
 
 /// Is TaKaDL's own window on screen (minimized counts as on screen)?
@@ -655,35 +729,27 @@ pub fn main_window_minimized() -> bool {
         .unwrap_or(false)
 }
 
-/// Brings TaKaDL's own window back on screen and gives it the focus. This talks to Win32
-/// directly instead of waiting for an egui frame, so it still works while the window sits in
-/// the tray. Returns false when the window was not found.
+/// Asks the UI thread to bring TaKaDL's own window back on screen and give it the focus. The
+/// actual restore is done by the UI thread with winit/egui `ViewportCommand`s: calling Win32
+/// `ShowWindow` from another thread bypasses winit's window state and corrupts the restore
+/// position of a minimized (or hidden) window. Returns false when the window was not found.
 pub fn show_main_window() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW,
-        ShowWindow, SW_HIDE, SW_RESTORE, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
-    };
-    let hwnd = match own_main_window() {
-        Some(h) => h,
-        None => return false,
-    };
-    unsafe {
-        if TRAY_MIN.swap(false, Ordering::SeqCst) {
-            // Back from the tray: the tool-window style has to go before the window can get a
-            // taskbar button again, which again needs a hide/show cycle.
-            ShowWindow(hwnd, SW_HIDE);
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_TOOLWINDOW as isize));
-            // SW_RESTORE both shows a hidden window and un-minimizes a minimized one.
-            ShowWindow(hwnd, SW_RESTORE);
-        } else if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
-        }
-        // The click that got us here counts as user input, so Windows allows taking the
-        // foreground; without this the window could come back behind other windows.
-        SetForegroundWindow(hwnd);
-        true
+    if own_main_window().is_none() {
+        return false;
     }
+    SHOW_REQUESTED.store(true, Ordering::SeqCst);
+    if let Ok(w) = TRAY_WAKE.lock() {
+        if let Some(f) = w.as_ref() {
+            f();
+        }
+    }
+    true
+}
+
+/// True exactly once for a pending `show_main_window` request; the UI thread then restores the
+/// window through egui viewport commands.
+pub fn take_show_request() -> bool {
+    SHOW_REQUESTED.swap(false, Ordering::SeqCst)
 }
 
 // ---------------------------------------------------------------------------
@@ -707,8 +773,15 @@ static TRAY_WAKE: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mu
 static TRAY_ENGINE: std::sync::Mutex<Option<Arc<Engine>>> = std::sync::Mutex::new(None);
 /// Handle of the hidden window that owns the tray icon, used to delete it on exit.
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
-/// Set while the main window sits minimized in the tray with the tool-window style on.
+/// Set while the main window sits minimized in the tray with its taskbar button removed.
 static TRAY_MIN: AtomicBool = AtomicBool::new(false);
+/// Serializes tray-mode transitions with the taskbar watcher's DeleteTab/AddTab calls.
+static TRAY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Set by `show_main_window` (engine threads); the UI thread performs the actual restore.
+static SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Set for `--startup`; the UI thread minimizes the window on its first frame.
+static STARTUP_MINIMIZE: AtomicBool = AtomicBool::new(false);
+static TRAY_WATCH_STARTED: AtomicBool = AtomicBool::new(false);
 
 const TRAY_ICON_ID: u32 = 1;
 const MENU_OPEN: usize = 1;
@@ -755,14 +828,10 @@ pub fn wake_ui() {
 }
 
 fn tray_send(cmd: TrayCommand) {
-    // The UI thread only paints while its window is visible, so the tray menu must not
-    // depend on it. Every action is therefore carried out right here as well, and then
-    // forwarded to the UI so the on-screen state follows once the window is back.
+    // The UI thread does the actual restore with egui viewport commands once it receives this
+    // command; calling Win32 ShowWindow here would fight winit's own window state.
     let quit = match cmd {
-        TrayCommand::Show => {
-            show_main_window();
-            false
-        }
+        TrayCommand::Show => false,
         TrayCommand::PauseAll => {
             if let Some(e) = tray_engine() {
                 e.pause_all();

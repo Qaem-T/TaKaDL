@@ -19,6 +19,14 @@ function setStatus(text, kind) {
   statusEl.className = "status" + (kind ? " " + kind : "");
 }
 
+// Closes this prompt tab and returns to the tab it was opened from.
+function closePrompt() {
+  chrome.runtime.sendMessage({ type: "close-tab" }, () => {
+    // Fallback for a page that was not opened by the extension.
+    window.close();
+  });
+}
+
 function busy(on) {
   addBtn.disabled = on;
   timeBtn.disabled = on;
@@ -87,7 +95,7 @@ async function add(mode) {
               : "Added to the queue in TaKaDL.",
           "ok"
         );
-        setTimeout(() => window.close(), 900);
+        setTimeout(closePrompt, 300);
       } else if (res && res.error === "not-running") {
         setStatus("TaKaDL is not running. Open it, then try again.", "err");
       } else {
@@ -106,7 +114,7 @@ keepBtn.addEventListener("click", () => {
   if (/^https?:/i.test(url)) {
     chrome.runtime.sendMessage({ type: "chrome-download", url: url });
   }
-  window.close();
+  closePrompt();
 });
 
 urlField.focus();
